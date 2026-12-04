@@ -2417,11 +2417,16 @@ class FetchCompletionTest : public SpillSelectTest {
         decrRefCount(k); /* the fetch holds the entry, not this key */
     }
 
-    /* Queues deletes until the engine refuses one, so the next request gets
-     * STORAGE_WOULDBLOCK. Their completions are harmless for extStorageDeinit. */
+    /* Queues spills until the storage engine refuses one, so the next request
+     * gets STORAGE_WOULDBLOCK. Their completions are handled as usual. */
     void fillEngineQueue() {
+        char name[32];
         storageStatus st;
-        while ((st = engine->del_async(0, "filler", 6, nullptr)) == STORAGE_OK);
+        int i = 0;
+        do {
+            snprintf(name, sizeof(name), "filler:%d", i++);
+            st = extStorageSpillItem(0, addRawKey(name));
+        } while (st == STORAGE_OK);
         ASSERT_EQ(st, STORAGE_WOULDBLOCK);
     }
 
@@ -3054,7 +3059,7 @@ TEST_F(BlockClientTest, DeferredFetchesRunBeforeSpills) {
     waitForFetches(c);
     EXPECT_FALSE(isBlocked(c));
     EXPECT_EQ(getStorageState(a), STORAGE_STATE_ONLY_MEMORY);
-    extStorageSpillDrain();
+    extStorageDrain();
 }
 
 /* Deferred fetches go in by age, and only as far as the free slots reach. The
@@ -3152,6 +3157,40 @@ TEST_F(BlockClientTest, ADeferredFetchInAnotherDbRunsAgainstThatDb) {
     kvstoreRelease(server.db[1]->keys);
     zfree(server.db[1]);
     server.dbnum = 1;
+}
+
+/* A DEL can start the delete of a key whose fetch waits for a queue slot. The
+ * waiting fetch is then dropped, and the key waits for its DEL once the delete
+ * finishes. */
+TEST_F(BlockClientTest, ADelOfAKeyWithADeferredFetchDropsTheFetch) {
+    server.clients_index = raxNew();
+    robj *a = addFlashKey("a");
+    client *get = makeClient("get a");
+    fillEngineQueue();
+    EXPECT_TRUE(extStorageBlockClientIfRequired(get));
+    EXPECT_EQ(numDeferred(), 1u);
+
+    /* One request run by hand frees one slot, which the delete takes. */
+    debugExtStorage("pause-foreground", "1");
+    ASSERT_EQ(storageMockRunIo(1), 1);
+    client *del = makeClient("del a");
+    EXPECT_TRUE(extStorageBlockClientIfRequired(del));
+    EXPECT_EQ(getStorageState(a), STORAGE_STATE_COPYING_TO_MEMORY);
+    /* The paused foreground handles no completion, so the pass finds the
+     * waiting fetch while its delete is in flight. */
+    extStorageBeforeSleep();
+    EXPECT_EQ(numDeferred(), 0u);
+    debugExtStorage("pause-foreground", "0");
+
+    for (int i = 0; i < 32 && infoField("ext_storage_num_items_deleting_from_storage:") > 0; i++) {
+        extStorageBeforeSleep();
+    }
+    ASSERT_EQ(infoField("ext_storage_num_items_deleting_from_storage:"), 0u);
+    EXPECT_EQ(infoField("ext_storage_num_keys_pending_deletion:"), 1u);
+    EXPECT_EQ(getStorageState(a), STORAGE_STATE_PENDING_DELETION);
+    EXPECT_EQ(numFetched(), 0u);
+    raxFree(server.clients_index);
+    server.clients_index = NULL;
 }
 
 /* ---------------------------------------------------------------------------

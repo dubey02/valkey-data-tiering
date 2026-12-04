@@ -24,6 +24,10 @@ proc wait_for_flash {args} {
     }
 }
 
+proc ext_info {field} {
+    return [getInfoProperty [r info ext_storage] ext_storage_$field]
+}
+
 # Each entry is a storage engine name and the module that provides it. The
 # built-in mock needs no module.
 set storage_engines [list mock {} hellostorage $hellostorage]
@@ -89,6 +93,29 @@ foreach {engine module} $storage_engines {
             assert_equal [string repeat h 1000] [r get held]
         } {} {needs:debug}
 
+        test "$engine: a DEL waits for its delete, and a GET on the key waits for the DEL" {
+            r flushall
+            r set k [string repeat x 1000]
+            r debug ext-storage spill k
+            wait_for_flash k
+            # The paused foreground holds the delete's completion.
+            r debug ext-storage pause-foreground 1
+            set rd_del [valkey_deferring_client]
+            set rd_get [valkey_deferring_client]
+            $rd_del del k
+            wait_for_blocked_clients_count 1
+            $rd_get get k
+            wait_for_blocked_clients_count 2
+            assert_equal 1 [ext_info num_items_deleting_from_storage]
+            r debug ext-storage pause-foreground 0
+            wait_for_blocked_clients_count 0
+            assert_equal 1 [$rd_del read]
+            assert_equal {} [$rd_get read]
+            $rd_del close
+            $rd_get close
+            assert_equal 0 [r dbsize]
+        } {} {needs:debug}
+
         if {$module ne {}} {
             test "$engine: PAUSE-BACKGROUND is refused without pause_processing" {
                 assert_error "*does not support pausing*" {r debug ext-storage pause-background 1}
@@ -121,4 +148,19 @@ start_server [list tags {"modules" "ext-storage"} overrides [list loadmodule $he
         assert_error "*registered a storage engine*" {r module unload hellostorage}
         assert_equal [getInfoProperty [r info ext_storage] ext_storage_engine] hellostorage
     }
+}
+
+# Invariant under test: a module subscribed to key events gets the unlink event
+# for a key deleted in memory, and none for a key on flash, whose value isn't in
+# memory.
+start_server [list tags {"modules" "ext-storage"} overrides [list loadmodule $hooks ext-storage-enabled yes ext-storage-engine mock]] {
+    test {a DEL of a key on flash sends no unlink event to a module} {
+        r set k [string repeat x 1000]
+        r set mem [string repeat x 1000]
+        r debug ext-storage spill k
+        wait_for_flash k
+        assert_equal 2 [r del k mem]
+        assert_equal 1 [r hooks.event_count key-info-mem]
+        assert_equal 0 [r hooks.event_count key-info-k]
+    } {} {needs:debug}
 }
