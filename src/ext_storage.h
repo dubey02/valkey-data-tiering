@@ -83,8 +83,10 @@ bool extStorageBlockClientIfRequired(client *c);
 /* Spills cold keys to free mem_tofree. Returns false when writes must be rejected. */
 bool extStorageSpillOverMaxmemory(size_t mem_tofree);
 
-/* Waits for every spill in flight to finish. Any DEBUG pause is lifted first. */
-void extStorageSpillDrain(void);
+/* Waits for every spill and delete in flight to finish. Any DEBUG pause is
+ * lifted first. */
+void extStorageDrain(void);
+bool extStorageDelayFreeClient(client *c);
 
 /* Whether ext-storage-spill-policy and an LRU or LFU maxmemory-policy disagree. */
 bool extStorageSpillPolicyConflicts(void);
@@ -105,7 +107,11 @@ static inline bool extStorageSpillOverMaxmemory(size_t mem_tofree) {
     UNUSED(mem_tofree);
     return true;
 }
-static inline void extStorageSpillDrain(void) {
+static inline void extStorageDrain(void) {
+}
+static inline bool extStorageDelayFreeClient(client *c) {
+    UNUSED(c);
+    return false;
 }
 
 #endif /* USE_EXT_STORAGE */

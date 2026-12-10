@@ -502,8 +502,9 @@ int dbGenericDeleteWithDictIndex(serverDb *db, robj *key, int async, int flags, 
         /* VM_StringDMA may call dbUnshareStringValue which may free val, so we
          * need to incr to retain val */
         incrRefCount(val);
-        /* Tells the module that the key has been unlinked from the database. */
-        moduleNotifyKeyUnlink(key, val, db->id, flags);
+        /* Tells the module that the key has been unlinked from the database.
+         * TODO(#81): modules miss the unlink event for keys on flash. */
+        if (extStorageIsMemoryOnly(val)) moduleNotifyKeyUnlink(key, val, db->id, flags);
         /* We want to try to unblock any module clients or clients using a blocking XREADGROUP */
         signalDeletedKeyAsReady(db, key, val->type);
         /* Match the incrRefCount above. */
@@ -526,7 +527,8 @@ int dbGenericDeleteWithDictIndex(serverDb *db, robj *key, int async, int flags, 
             dbUntrackKeyWithVolatileItems(db, val);
         }
 
-        if (async) {
+        /* A value on flash is NULL, so lazy free can't size it. */
+        if (async && extStorageIsMemoryOnly(val)) {
             freeObjAsync(key, val, db->id);
         } else {
             decrRefCount(val);
@@ -690,9 +692,10 @@ long long emptyData(int dbnum, int flags, void(callback)(hashtable *)) {
     /* bgIteration must be notified for flushall. */
     if (dbnum == -1) bgIteration_flushall();
 
-    /* The storage engine may still be reading values that are about to be freed.
+    /* The storage engine may still be reading values that are about to be
+     * freed, and deletes in flight still hold their keys.
      * TODO(#51): values on flash are not deleted from the storage engine. */
-    extStorageSpillDrain();
+    extStorageDrain();
 
     /* Fire the flushdb modules event. */
     moduleFireServerEvent(VALKEYMODULE_EVENT_FLUSHDB, VALKEYMODULE_SUBEVENT_FLUSHDB_START, &fi);
@@ -1870,6 +1873,8 @@ int dbSwapDatabases(int id1, int id2) {
  * database (temp) as the main (active) database, the actual freeing of old database
  * (which will now be placed in the temp one) is done later. */
 void swapMainDbWithTempDb(serverDb **tempDb) {
+    /* Deletes in flight hold entries of the tables that are about to be freed. */
+    extStorageDrain();
     for (int i = 0; i < server.dbnum; i++) {
         if (tempDb[i] == NULL && server.db[i] == NULL) continue;
         if (tempDb[i] == NULL) tempDb[i] = createDatabase(i);

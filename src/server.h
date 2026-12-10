@@ -888,7 +888,8 @@ typedef enum {
     STORAGE_STATE_ONLY_MEMORY = 0,       /* Value in memory */
     STORAGE_STATE_COPYING_TO_FLASH = 1,  /* Spill in flight, value still in memory */
     STORAGE_STATE_ONLY_FLASH = 2,        /* Value on flash only */
-    STORAGE_STATE_COPYING_TO_MEMORY = 3, /* Fetch in flight from flash */
+    STORAGE_STATE_COPYING_TO_MEMORY = 3, /* Fetch or delete in flight or waiting for a slot */
+    STORAGE_STATE_PENDING_DELETION = 4,  /* Flash record deleted, waiting for its DEL */
     STORAGE_STATE_NUM_STATES
 } storageState;
 
