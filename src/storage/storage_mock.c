@@ -7,9 +7,10 @@
 /* In-memory reference storage engine.
  *
  * Keeps serialized values in a per-database chained hash table. It links only
- * against storage.h, so unit tests can build it on its own. */
+ * against storage.h and zmalloc, so unit tests can build it on its own. */
 
 #include "storage.h"
+#include "zmalloc.h"
 
 #include <assert.h>
 #include <stdlib.h>
@@ -273,6 +274,7 @@ int storageMockRunIo(int max) {
             comp->status = mockGet(req->db_id, req->key, req->key_len, &comp->value);
             break;
         case STORAGE_OP_DEL: comp->status = mockDel(req->db_id, req->key, req->key_len); break;
+        case STORAGE_OP_EVICTED: break; /* Never submitted. */
         }
 
         free(req->key);
@@ -282,6 +284,20 @@ int storageMockRunIo(int max) {
         n++;
     }
     return n;
+}
+
+void storageMockEvict(uint32_t db_id, const char *key, size_t key_len) {
+    assert(db_id < mock.num_databases && mock.completions_len < MOCK_MAX_COMPLETED);
+    mockDel(db_id, key, key_len);
+    int tail = (mock.completions_head + mock.completions_len) % MOCK_MAX_COMPLETED;
+    char *copy = zmalloc(key_len);
+    memcpy(copy, key, key_len);
+    mock.completions[tail] = (storageCompletion){
+        .op_type = STORAGE_OP_EVICTED,
+        .db_id = db_id,
+        .key = copy,
+        .key_len = key_len};
+    mock.completions_len++;
 }
 
 static int mockPollCompletions(storageCompletion *out, int max) {

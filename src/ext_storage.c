@@ -404,6 +404,7 @@ void extStorageInit(void) {
 
 static void spillComplete(const storageCompletion *comp);
 static void handleGetCompletion(const storageCompletion *completion);
+static void handleExtStorageEviction(const storageCompletion *completion);
 static void retryDeferredFetches(void);
 static void dropDeferredFetch(listNode *ln);
 static mstime_t oldestDeferredFetchMs(void);
@@ -419,6 +420,9 @@ static void extStorageProcessCompletion(const storageCompletion *completion) {
         break;
     case STORAGE_OP_DEL:
         if (completion->status == STORAGE_OK) ext_storage.stats.total_num_items_deleted++;
+        break;
+    case STORAGE_OP_EVICTED:
+        handleExtStorageEviction(completion);
         break;
     }
 }
@@ -977,12 +981,39 @@ static mstime_t oldestDeferredFetchMs(void) {
     return mstime() - ((deferredFetch *)listNodeValue(ln))->since;
 }
 
+/* Deletes a key whose value the storage engine evicted.
+ * TODO(#77): not deferred while the key's slot is migrating. */
+static void handleExtStorageEviction(const storageCompletion *completion) {
+    robj *key = createStringObject(completion->key, completion->key_len);
+    zfree(completion->key);
+    serverDb *db = server.db[completion->db_id];
+    sds name = objectGetVal(key);
+    robj *entry = dbFind(db, name);
+    storageState state = entry ? getStorageState(entry) : STORAGE_STATE_ONLY_MEMORY;
+    if (state == STORAGE_STATE_ONLY_FLASH || state == STORAGE_STATE_COPYING_TO_MEMORY) {
+        if (state == STORAGE_STATE_COPYING_TO_MEMORY) setStorageState(entry, STORAGE_STATE_EVICTED);
+        evictSingleKey(db, key, getKVStoreIndexForKey(name));
+    }
+    decrRefCount(key);
+}
+
 /* Moves a fetched value into its entry, then unblocks the clients waiting on
  * the key. fetchItem's reference on the request's entry keeps it from being
  * freed or moved by defrag until now. */
 static void handleGetCompletion(const storageCompletion *completion) {
     serverAssert(ext_storage.stats.num_items_fetching > 0);
     ext_storage.stats.num_items_fetching--;
+    robj *entry = completion->request->entry;
+    if (getStorageState(entry) == STORAGE_STATE_EVICTED) {
+        /* Evicted during the fetch. */
+        zfree(completion->request);
+        if (completion->value) decrRefCount(completion->value);
+        robj key;
+        initStaticStringObject(key, objectGetKey(entry));
+        unblockClientsInUseOnKey(&key);
+        decrRefCount(entry);
+        return;
+    }
     if (completion->status == STORAGE_OK) {
         ext_storage.stats.total_num_items_fetched++;
     } else {
@@ -991,7 +1022,6 @@ static void handleGetCompletion(const storageCompletion *completion) {
         serverPanic("Fetch from flash failed"); /* TODO(#137): Proper error handling. */
     }
 
-    robj *entry = completion->request->entry;
     zfree(completion->request);
     serverAssert(getStorageState(entry) == STORAGE_STATE_COPYING_TO_MEMORY);
     serverAssert(objectGetVal(entry) == NULL);

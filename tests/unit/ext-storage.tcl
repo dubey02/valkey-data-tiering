@@ -958,3 +958,45 @@ if {$tiering_built} {
     file delete -force $primary_path $replica_path
   }
 }
+
+# Writes 3000 keys of 12000 bytes, more than maxmemory plus the FlashCache log.
+proc populate_past_flash {} {
+    for {set b 0} {$b < 15} {incr b} {
+        r debug populate 200 b$b 12000
+        after 20
+    }
+}
+
+# Checks the value of every key that is left.
+proc check_populated_keys {} {
+    for {set b 0} {$b < 15} {incr b} {
+        for {set i 0} {$i < 200} {incr i} {
+            set v [r get b$b:$i]
+            if {$v eq {}} continue
+            assert_equal 12000 [string length $v]
+            assert_equal value:$i [string range $v 0 [string length value:$i]-1]
+        }
+    }
+}
+
+if {$tiering_built} {
+    set overrides {ext-storage-enabled yes ext-storage-engine flashcache ext-storage-path fc
+        ext-storage-capacity 16mb maxmemory 8mb maxmemory-policy allkeys-lru rdbcompression no
+        ext-storage-throttle-enabled no save ""}
+    start_server [list tags {"ext-storage external:skip"} overrides $overrides] {
+        test {Keys FlashCache evicts are deleted from the valkey server} {
+            populate_past_flash
+            wait_for_condition 100 100 {[s evicted_keys] > 0} else {
+                puts [r info storage_engine]
+                fail "FlashCache evicted nothing"
+            }
+            check_populated_keys
+            # Read atomically.
+            r multi
+            r dbsize
+            r info stats
+            lassign [r exec] keys stats
+            assert_equal 3000 [expr {$keys + [getInfoProperty $stats evicted_keys]}]
+        } {} {needs:debug}
+    }
+}

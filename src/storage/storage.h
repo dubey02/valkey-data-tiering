@@ -69,6 +69,8 @@ typedef enum {
     STORAGE_OP_PUT = 0,
     STORAGE_OP_GET = 1,
     STORAGE_OP_DEL = 2,
+    /* The storage engine evicted an entry. Has no request. */
+    STORAGE_OP_EVICTED = 3,
 } storageOpType;
 
 /* Callbacks that convert between a keyspace entry and its serialized bytes.
@@ -90,9 +92,10 @@ typedef struct storageSerializer {
  * Completions
  * ---------------------------------------------------------------------------*/
 
-/* A finished asynchronous request. */
+/* A finished asynchronous request, or an eviction. An eviction comes after
+ * the completion of the write that stored the entry. */
 typedef struct storageCompletion {
-    /* The request supplied to the *_async call. */
+    /* The request supplied to the *_async call. NULL for STORAGE_OP_EVICTED. */
     storageRequestContext *request;
     /* The operation this completes. */
     storageOpType op_type;
@@ -105,6 +108,11 @@ typedef struct storageCompletion {
     valkeyObject *value;
     /* The serialized size of the value, for a PUT. Zero otherwise. */
     size_t stored_bytes;
+    /* The evicted key, allocated with zmalloc and freed by the caller. NULL
+     * otherwise. */
+    char *key;
+    /* Length of key. */
+    size_t key_len;
 } storageCompletion;
 
 /* ---------------------------------------------------------------------------

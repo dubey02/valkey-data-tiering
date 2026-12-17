@@ -490,7 +490,7 @@ static unsigned long evictionTimeLimitUs(void) {
 /* Evict a single key from the database. This function handles the deletion,
  * memory tracking, propagation, and notification for a single evicted key.
  * Returns the amount of memory freed (in bytes). */
-static long long evictSingleKey(serverDb *db, robj *keyobj, int slot) {
+long long evictSingleKey(serverDb *db, robj *keyobj, int slot) {
     long long delta;
     mstime_t eviction_latency;
 
