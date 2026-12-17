@@ -889,6 +889,7 @@ typedef enum {
     STORAGE_STATE_COPYING_TO_FLASH = 1,  /* Spill in flight, value still in memory */
     STORAGE_STATE_ONLY_FLASH = 2,        /* Value on flash only */
     STORAGE_STATE_COPYING_TO_MEMORY = 3, /* Fetch in flight from flash */
+    STORAGE_STATE_EVICTED = 4,           /* Evicted while a fetch was in flight */
     STORAGE_STATE_NUM_STATES
 } storageState;
 
@@ -3688,6 +3689,7 @@ int zzlLexValueGteMin(unsigned char *p, zlexrangespec *spec);
 int zzlLexValueLteMax(unsigned char *p, zlexrangespec *spec);
 
 /* Core functions */
+long long evictSingleKey(serverDb *db, robj *keyobj, int slot);
 int getMaxmemoryState(size_t *total, size_t *logical, size_t *tofree, float *level);
 size_t freeMemoryGetNotCountedMemory(void);
 int overMaxmemoryAfterAlloc(size_t moremem);

@@ -234,6 +234,7 @@ class StorageFlashCacheTest : public ::testing::Test {
             int n = engine->poll_completions(done, 16);
             for (int i = 0; i < n; i++) {
                 if (done[i].value) decrRefCount((robj *)done[i].value);
+                zfree(done[i].key);
             }
             if (n == 0) {
                 usleep(WAIT_STEP_US);
@@ -256,6 +257,37 @@ class StorageFlashCacheTest : public ::testing::Test {
     dbEntry *makeEntry(sds key, const char *val) {
         robj *o = createStringObject(val, strlen(val));
         return objectSetKeyAndExpire(o, key, EXPIRY_NONE);
+    }
+
+    /* Writes a 16 KiB value under k<i>, counting evictions in *evicted. */
+    storageStatus writeLargeAndWait(int i, int *evicted) {
+        static char val[16 * 1024];
+        memset(val, 'v', sizeof(val) - 1);
+        sds key = sdscatprintf(sdsempty(), "k%d", i);
+        dbEntry *entry = makeEntry(key, val);
+        storageStatus st = engine->put_async(0, key, sdslen(key), entry, nullptr);
+        while (st == STORAGE_OK) {
+            storageCompletion comp = {};
+            if (waitForCompletions(&comp) != 1) {
+                ADD_FAILURE() << "no completion arrived";
+                break;
+            }
+            if (comp.op_type == STORAGE_OP_PUT) {
+                st = comp.status;
+                break;
+            }
+            EXPECT_EQ(comp.op_type, STORAGE_OP_EVICTED);
+            EXPECT_EQ(comp.request, nullptr);
+            char name[32] = {0};
+            memcpy(name, comp.key, comp.key_len < sizeof(name) - 1 ? comp.key_len : sizeof(name) - 1);
+            EXPECT_EQ(name[0], 'k');
+            EXPECT_LT(atoi(name + 1), i) << "evicted " << name;
+            zfree(comp.key);
+            (*evicted)++;
+        }
+        sdsfree(key);
+        decrRefCount(entry);
+        return st;
     }
 };
 
@@ -878,6 +910,29 @@ TEST_F(StorageFlashCacheTest, PausingUnderLoadLosesNoRequest) {
         sdsfree(keys[i]);
         decrRefCount(entries[i]);
     }
+}
+
+/* Writing twice the log size evicts the oldest entries. */
+TEST_F(StorageFlashCacheTest, OldEntriesAreEvictedAndReported) {
+    cfg.capacity_bytes = 16 * 1024 * 1024;
+    openEngine();
+    int evicted = 0;
+    const int total = 2048;
+    for (int i = 0; i < total; i++) ASSERT_EQ(writeLargeAndWait(i, &evicted), STORAGE_OK) << "write " << i;
+    EXPECT_GT(evicted, 0);
+    EXPECT_LT(evicted, total);
+
+    sds last = sdscatprintf(sdsempty(), "k%d", total - 1);
+    ASSERT_EQ(engine->get_async(0, last, sdslen(last), nullptr), STORAGE_OK);
+    storageCompletion comp = {};
+    do {
+        ASSERT_EQ(waitForCompletions(&comp), 1);
+        zfree(comp.key);
+    } while (comp.op_type == STORAGE_OP_EVICTED);
+    EXPECT_EQ(comp.op_type, STORAGE_OP_GET);
+    EXPECT_EQ(comp.status, STORAGE_OK);
+    if (comp.value) decrRefCount((robj *)comp.value);
+    sdsfree(last);
 }
 
 #endif /* USE_EXT_STORAGE */

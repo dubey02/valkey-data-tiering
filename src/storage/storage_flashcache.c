@@ -174,7 +174,7 @@ static struct {
     mutexQueue *requests;
     /* Finished requests waiting for the main thread. */
     mutexQueue *completions;
-    /* Requests submitted and not yet polled. */
+    /* Requests submitted and not yet polled. Evictions are not counted. */
     size_t outstanding;
     /* Wakes the idle IO thread when a request is queued. */
     pthread_mutex_t wake_mutex;
@@ -541,7 +541,7 @@ static void fcPauseProcessing(bool paused) {
     pthread_mutex_unlock(&fc_io.submit_mutex);
 }
 
-/* Collects finished requests. */
+/* Collects finished requests and evictions. */
 static int fcPollCompletions(storageCompletion *out, int max) {
     if (!fc_io.running || max <= 0) return 0;
     fifo *done = mutexQueuePopAll(fc_io.completions, false);
@@ -551,14 +551,13 @@ static int fcPollCompletions(storageCompletion *out, int max) {
     fcRequest *r;
     while (total < max && fifoPop(done, (void **)&r)) {
         out[total++] = r->completed_request;
+        if (r->op != STORAGE_OP_EVICTED) fc_io.outstanding--;
         fcFreeRequest(r);
     }
 
     /* Leftovers go back to the head, so completion order is kept. */
     while (fifoPop(done, (void **)&r)) mutexQueuePushPriority(fc_io.completions, r);
     fifoRelease(done);
-
-    fc_io.outstanding -= (size_t)total;
     return total;
 }
 
@@ -585,18 +584,21 @@ static uint64_t fcMonotonicClockUs(void) {
     return fc_io.monotonic_clock_us();
 }
 
-/* FlashCache reports a key it dropped when flash filled up. The drop is counted
- * and logged once. The in-memory key is not removed yet, so a later fetch of
- * it reports not found. */
+/* Called by garbage collection on the IO thread for each evicted entry. */
 static void fcEvictionCb(void *context, uint32_t db_id, char *key, size_t key_len) {
     (void)context;
-    (void)key;
-    if (fc_io.io_stats.num_items_evicted++ == 0 && fc_io.logger != NULL) {
-        fc_io.logger(STORAGE_LOG_WARNING,
-                     "FlashCache evicted a record (db %u, key length %zu). Evicted keys stay in memory "
-                     "until eviction is wired to the valkey server. Fetches of them will report not found.",
-                     (unsigned)db_id, key_len);
-    }
+    fc_io.io_stats.num_items_evicted++;
+    fcRequest *r = zcalloc(sizeof(*r));
+    r->op = STORAGE_OP_EVICTED;
+    /* Freed by the valkey server. */
+    char *copy = zmalloc(key_len);
+    memcpy(copy, key, key_len);
+    r->completed_request = (storageCompletion){
+        .op_type = STORAGE_OP_EVICTED,
+        .db_id = db_id,
+        .key = copy,
+        .key_len = key_len};
+    mutexQueueAdd(fc_io.completions, r);
 }
 
 /* Called during long FlashCache operations. Nothing to do yet, but FlashCache
@@ -756,6 +758,17 @@ static storageStatus fcClose(void) {
     if (fc_io.fc_initialized) {
         flashcacheTearDown();
         fc_io.fc_initialized = 0;
+    }
+
+    /* Evictions nobody collected. */
+    fifo *left = mutexQueuePopAll(fc_io.completions, false);
+    if (left != NULL) {
+        fcRequest *r;
+        while (fifoPop(left, (void **)&r)) {
+            zfree(r->completed_request.key);
+            fcFreeRequest(r);
+        }
+        fifoRelease(left);
     }
 
     pthread_cond_destroy(&fc_io.wake_cond);

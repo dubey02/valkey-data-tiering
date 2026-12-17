@@ -2603,6 +2603,80 @@ TEST_F(FetchCompletionTest, AFetchForADeletedKeyCompletesOnTheDetachedEntry) {
 }
 
 /* ---------------------------------------------------------------------------
+ * Evictions by the storage engine
+ * ---------------------------------------------------------------------------*/
+
+TEST_F(FetchCompletionTest, AnEvictedKeyOnFlashIsDeleted) {
+    robj *entry = addRawKey("key");
+    spill(entry);
+    startKeyDeletes();
+    long long evicted = server.stat_evictedkeys;
+
+    storageMockEvict(0, "key", 3);
+    extStorageBeforeSleep();
+
+    EXPECT_FALSE(keyExists("key"));
+    EXPECT_EQ(server.stat_evictedkeys, evicted + 1);
+    endKeyDeletes();
+}
+
+/* Covers lazy freeing for each type. */
+TEST_F(FetchCompletionTest, EveryEvictedTypeIsDeleted) {
+    server.lazyfree_lazy_eviction = 1;
+    robj *objs[NUM_TEST_OBJECTS];
+    int n = createOneOfEachObject(objs);
+    char keys[NUM_TEST_OBJECTS][16];
+    int num_spilled = 0;
+    for (int i = 0; i < n; i++) {
+        addOneElement(objs[i]);
+        snprintf(keys[num_spilled], sizeof(keys[0]), "key%d", i);
+        robj *entry = addKey(keys[num_spilled], objs[i]);
+        if (entry->hasembval || entry->encoding == OBJ_ENCODING_INT) continue;
+        spill(entry);
+        num_spilled++;
+    }
+    ASSERT_EQ(num_spilled, n - 2);
+    startKeyDeletes();
+
+    for (int i = 0; i < num_spilled; i++) storageMockEvict(0, keys[i], strlen(keys[i]));
+    extStorageBeforeSleep();
+
+    for (int i = 0; i < num_spilled; i++) EXPECT_FALSE(keyExists(keys[i])) << keys[i];
+    endKeyDeletes();
+    server.lazyfree_lazy_eviction = 0;
+}
+
+TEST_F(FetchCompletionTest, AKeyEvictedDuringItsFetchIsDeleted) {
+    robj *entry = addRawKey("key");
+    spill(entry);
+    startFetch(entry);
+    startKeyDeletes();
+    long long evicted = server.stat_evictedkeys;
+
+    /* Reported before the fetch completes. */
+    storageMockEvict(0, "key", 3);
+    extStorageBeforeSleep();
+
+    EXPECT_FALSE(keyExists("key"));
+    EXPECT_EQ(server.stat_evictedkeys, evicted + 1);
+    endKeyDeletes();
+}
+
+TEST_F(FetchCompletionTest, AnEvictionOfAKeyInMemoryKeepsIt) {
+    robj *entry = addRawKey("key");
+    startKeyDeletes();
+    long long evicted = server.stat_evictedkeys;
+
+    storageMockEvict(0, "key", 3);
+    extStorageBeforeSleep();
+
+    EXPECT_TRUE(keyExists("key"));
+    EXPECT_EQ(getStorageState(entry), STORAGE_STATE_ONLY_MEMORY);
+    EXPECT_EQ(server.stat_evictedkeys, evicted);
+    endKeyDeletes();
+}
+
+/* ---------------------------------------------------------------------------
  * Client blocking
  * ---------------------------------------------------------------------------*/
 

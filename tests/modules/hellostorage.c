@@ -326,6 +326,7 @@ static void helloRun(const helloRequest *req, storageCompletion *comp) {
     case STORAGE_OP_DEL:
         comp->status = helloDel(req->db_id, req->key, req->key_len);
         break;
+    case STORAGE_OP_EVICTED: break; /* Never submitted. */
     }
 }
 

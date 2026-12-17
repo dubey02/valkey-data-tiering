@@ -77,6 +77,11 @@ static inline bool extStorageIsMemoryOnly(const robj *o) {
     return o->storage_state == STORAGE_STATE_ONLY_MEMORY;
 }
 
+/* Whether the value is in DRAM, including while it is being spilled. */
+static inline bool extStorageIsValueInMemory(const robj *o) {
+    return o->storage_state == STORAGE_STATE_ONLY_MEMORY || o->storage_state == STORAGE_STATE_COPYING_TO_FLASH;
+}
+
 /* Starts fetches for spilled keys and blocks the client. Returns true if blocked. */
 bool extStorageBlockClientIfRequired(client *c);
 
@@ -98,6 +103,10 @@ static inline bool extStorageSpillPolicyConflicts(void) {
     return false;
 }
 static inline bool extStorageIsMemoryOnly(const robj *o) {
+    UNUSED(o);
+    return true;
+}
+static inline bool extStorageIsValueInMemory(const robj *o) {
     UNUSED(o);
     return true;
 }
