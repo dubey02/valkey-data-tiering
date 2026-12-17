@@ -2005,6 +2005,9 @@ void beforeSleep(struct aeEventLoop *eventLoop) {
      * must be done before flushAppendOnlyFile, in case of appendfsync=always,
      * since the unblocked clients may write data. */
     blockedBeforeSleep();
+#ifdef USE_EXT_STORAGE
+    extStorageFinishDeletes();
+#endif
 
     /* Record cron time in beforeSleep, which is the sum of active-expire, active-defrag and all other
      * tasks done by cron and beforeSleep, but excluding read, write and AOF, that are counted by other

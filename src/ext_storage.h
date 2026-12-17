@@ -37,6 +37,10 @@ void extStorageDeinit(void);
 /* Handles finished requests. */
 void extStorageBeforeSleep(void);
 
+/* Removes the keys finished deletes left behind. Runs after the unblocked
+ * clients. */
+void extStorageFinishDeletes(void);
+
 /* Crash handler only. Stops the storage engine threads with no cleanup. */
 void extStorageKillThreads(void);
 
@@ -83,8 +87,9 @@ bool extStorageBlockClientIfRequired(client *c);
 /* Spills cold keys to free mem_tofree. Returns false when writes must be rejected. */
 bool extStorageSpillOverMaxmemory(size_t mem_tofree);
 
-/* Waits for every spill in flight to finish. Any DEBUG pause is lifted first. */
-void extStorageSpillDrain(void);
+/* Waits for every spill and delete to finish, before the caller frees the keys
+ * of 'dbnum', or of every db when it is -1. Any DEBUG pause is lifted first. */
+void extStorageDrain(int dbnum);
 
 /* Whether ext-storage-spill-policy and an LRU or LFU maxmemory-policy disagree. */
 bool extStorageSpillPolicyConflicts(void);
@@ -105,7 +110,8 @@ static inline bool extStorageSpillOverMaxmemory(size_t mem_tofree) {
     UNUSED(mem_tofree);
     return true;
 }
-static inline void extStorageSpillDrain(void) {
+static inline void extStorageDrain(int dbnum) {
+    UNUSED(dbnum);
 }
 
 #endif /* USE_EXT_STORAGE */
