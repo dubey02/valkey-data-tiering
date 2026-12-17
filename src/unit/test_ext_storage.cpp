@@ -28,7 +28,7 @@ extern "C" {
 #include "storage/storage.h"
 #include "storage/storage_flashcache.h"
 #include "storage/storage_mock.h"
-void submitRequest(int dbid, robj *o, bool is_delete);
+void submitFetchOrDefer(int dbid, robj *o);
 extern hashtableType commandSetType;
 void streamFreeCG(streamCG *cg);
 void createSharedObjects(void);
@@ -2411,7 +2411,7 @@ class FetchCompletionTest : public SpillSelectTest {
 
     /* Submits a fetch the way a blocked command does. */
     void startFetch(robj *entry, int dbid = 0) {
-        submitRequest(dbid, entry, false);
+        submitFetchOrDefer(dbid, entry);
     }
 
     /* Queues spills until the storage engine refuses one, so the next request
@@ -3056,7 +3056,7 @@ TEST_F(BlockClientTest, DeferredFetchesRunBeforeSpills) {
     waitForFetches(c);
     EXPECT_FALSE(isBlocked(c));
     EXPECT_EQ(getStorageState(a), STORAGE_STATE_ONLY_MEMORY);
-    extStorageDrain();
+    extStorageDrain(-1);
 }
 
 /* Deferred fetches go in by age, and only as far as the free slots reach. The
@@ -3181,6 +3181,50 @@ TEST_F(BlockClientTest, ADelOfAKeyWithADeferredFetchWaitsForTheFetch) {
     EXPECT_EQ(infoField("ext_storage_total_num_items_deleted_from_storage:"), 0u);
     raxFree(server.clients_index);
     server.clients_index = NULL;
+}
+
+/* A DEL of keys on flash deletes their flash records without a fetch. The keys
+ * then wait as PENDING_DELETION, where the DEL passes on its next run. */
+TEST_F(BlockClientTest, ADelOfKeysOnFlashDeletesTheirRecordsThenPasses) {
+    robj *a = addFlashKey("a");
+    robj *b = addFlashKey("b");
+    client *del = makeClient("del a b");
+    EXPECT_TRUE(extStorageBlockClientIfRequired(del));
+    EXPECT_TRUE(isBlocked(del));
+    EXPECT_EQ(getStorageState(a), STORAGE_STATE_COPYING_TO_MEMORY);
+    EXPECT_EQ(getStorageState(b), STORAGE_STATE_COPYING_TO_MEMORY);
+    EXPECT_EQ(infoField("ext_storage_num_items_deleting_from_storage:"), 2u);
+
+    waitForFetches(del);
+    ASSERT_FALSE(isBlocked(del));
+    resume(del);
+    EXPECT_EQ(getStorageState(a), STORAGE_STATE_PENDING_DELETION);
+    EXPECT_EQ(getStorageState(b), STORAGE_STATE_PENDING_DELETION);
+    EXPECT_EQ(infoField("ext_storage_num_items_deleting_from_storage:"), 0u);
+    EXPECT_EQ(infoField("ext_storage_total_num_items_deleted_from_storage:"), 2u);
+    EXPECT_EQ(numFetched(), 0u);
+    EXPECT_FALSE(extStorageBlockClientIfRequired(del));
+}
+
+/* A delete still waiting for a queue slot at shutdown was never sent to the
+ * storage engine, so it is dropped and its key goes back to ONLY_FLASH. */
+TEST_F(BlockClientTest, ShutdownDropsADeleteWaitingForASlot) {
+    robj *a = addFlashKey("a");
+    fillEngineQueue();
+    client *del = makeClient("del a");
+    EXPECT_TRUE(extStorageBlockClientIfRequired(del));
+    EXPECT_TRUE(isBlocked(del));
+    EXPECT_EQ(getStorageState(a), STORAGE_STATE_COPYING_TO_MEMORY);
+    EXPECT_EQ(infoField("ext_storage_num_deletes_deferred:"), 1u);
+    EXPECT_EQ(infoField("ext_storage_num_items_deleting_from_storage:"), 0u);
+
+    extStorageDeinit();
+    ASSERT_FALSE(isBlocked(del));
+    resume(del);
+    EXPECT_EQ(getStorageState(a), STORAGE_STATE_ONLY_FLASH);
+
+    extStorageInit();
+    EXPECT_EQ(infoField("ext_storage_num_deletes_deferred:"), 0u);
 }
 
 /* ---------------------------------------------------------------------------
@@ -3581,7 +3625,7 @@ class ExtStoragePauseTest : public SpillSelectTest, public ::testing::WithParamI
 
     /* Submits a fetch the way a blocked command does. */
     void startFetch(robj *entry) {
-        submitRequest(0, entry, false);
+        submitFetchOrDefer(0, entry);
     }
 
     /* Checks the 200-byte value from addRawKey is back in memory. */

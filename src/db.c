@@ -695,7 +695,7 @@ long long emptyData(int dbnum, int flags, void(callback)(hashtable *)) {
     /* The storage engine may still be reading values that are about to be
      * freed, and deletes in flight still hold their keys.
      * TODO(#51): values on flash are not deleted from the storage engine. */
-    extStorageDrain();
+    extStorageDrain(dbnum);
 
     /* Fire the flushdb modules event. */
     moduleFireServerEvent(VALKEYMODULE_EVENT_FLUSHDB, VALKEYMODULE_SUBEVENT_FLUSHDB_START, &fi);
@@ -1874,7 +1874,7 @@ int dbSwapDatabases(int id1, int id2) {
  * (which will now be placed in the temp one) is done later. */
 void swapMainDbWithTempDb(serverDb **tempDb) {
     /* Deletes in flight hold entries of the tables that are about to be freed. */
-    extStorageDrain();
+    extStorageDrain(-1);
     for (int i = 0; i < server.dbnum; i++) {
         if (tempDb[i] == NULL && server.db[i] == NULL) continue;
         if (tempDb[i] == NULL) tempDb[i] = createDatabase(i);

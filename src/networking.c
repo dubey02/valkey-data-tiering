@@ -44,7 +44,6 @@
 #include "module.h"
 #include "connection.h"
 #include "zmalloc.h"
-#include "ext_storage.h"
 #include <strings.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
@@ -2350,7 +2349,7 @@ int freeClient(client *c) {
 
     /* If a client is protected, yet we need to free it right now, make sure
      * to at least use asynchronous freeing. */
-    if (c->flag.protected || c->flag.protected_rdb_channel || clientHasPendingIO(c) || extStorageDelayFreeClient(c)) {
+    if (c->flag.protected || c->flag.protected_rdb_channel || clientHasPendingIO(c)) {
         freeClientAsync(c);
         return 0;
     }
@@ -2649,7 +2648,7 @@ int freeClientsInAsyncFreeQueue(void) {
             c->flag.protected_rdb_channel = 0;
         }
 
-        if (c->flag.protected || clientHasPendingIO(c) || extStorageDelayFreeClient(c)) continue;
+        if (c->flag.protected || clientHasPendingIO(c)) continue;
 
         c->flag.close_asap = 0;
         freeClient(c);
