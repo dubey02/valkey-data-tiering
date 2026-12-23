@@ -190,7 +190,7 @@ if {$tiering_built} {
             assert_equal 0 [r dbsize]
             assert_equal 0 [getInfoProperty [r info ext_storage] ext_storage_foreground_paused]
             assert_equal 0 [getInfoProperty [r info ext_storage] ext_storage_background_paused]
-            verify_log_message 0 "*Lifting the DEBUG pause*to drain spills in flight*" 0
+            verify_log_message 0 "*Lifting the DEBUG pause*to drain requests in flight*" 0
         } {} {needs:debug}
 
         test "A fetch that finds the queue full is deferred and the valkey server keeps serving ($engine)" {
@@ -857,6 +857,54 @@ if {$tiering_built} {
             r config set ext-storage-throttle-enabled no ext-storage-throttle-max-percent 120 maxmemory 0
             r flushall
         } {OK} {needs:debug}
+
+        test "DEL and UNLINK remove spilled keys and allow them to be recreated ($engine)" {
+            r flushall
+            set config [r config get maxmemory maxmemory-policy notify-keyspace-events]
+            set subscriber [valkey_deferring_client]
+            set del_key "del\x00flash"
+            set unlink_key "unlink:flash"
+            set old_value [string repeat x 4096]
+            set del_value [string repeat y 4096]
+            set unlink_value [string repeat z 4096]
+            set failed [catch {
+                assert_equal OK [r mset $del_key $old_value $unlink_key $old_value]
+                set before [spilled_keys]
+                # These are the only spillable keys in this DB.
+                r config set maxmemory-policy noeviction maxmemory 1
+                wait_for_condition 100 50 {
+                    [spilled_keys] == $before + 2
+                } else {
+                    fail_with_state "the test keys didn't spill"
+                }
+                r config set maxmemory 0
+
+                r config set notify-keyspace-events Eg
+                set pattern {__keyevent@*__:del}
+                $subscriber psubscribe $pattern
+                $subscriber read
+
+                assert_equal 1 [r del $del_key $del_key missing]
+                assert_equal 1 [r unlink $unlink_key]
+                assert_equal 0 [r exists $del_key $unlink_key]
+                assert_equal OK [r mset $del_key $del_value $unlink_key $unlink_value]
+                assert_equal [list $del_value $unlink_value] [r mget $del_key $unlink_key]
+
+                $subscriber punsubscribe $pattern
+                foreach key [list $del_key $unlink_key] {
+                    set event [$subscriber read]
+                    assert_equal pmessage [lindex $event 0]
+                    assert_match {__keyevent@*__:del} [lindex $event 2]
+                    assert_equal $key [lindex $event 3]
+                }
+                assert_equal [list punsubscribe $pattern 0] [$subscriber read]
+            } err opts]
+            $subscriber close
+            r config set maxmemory 0
+            r flushall
+            r config set {*}$config
+            if {$failed} {return -options $opts $err}
+        }
     }
     file delete -force $path
 
