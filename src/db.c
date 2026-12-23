@@ -502,8 +502,9 @@ int dbGenericDeleteWithDictIndex(serverDb *db, robj *key, int async, int flags, 
         /* VM_StringDMA may call dbUnshareStringValue which may free val, so we
          * need to incr to retain val */
         incrRefCount(val);
-        /* Tells the module that the key has been unlinked from the database. */
-        moduleNotifyKeyUnlink(key, val, db->id, flags);
+        /* Tells the module that the key has been unlinked from the database.
+         * TODO(#81): modules miss the unlink event for keys on flash. */
+        if (extStorageIsMemoryOnly(val)) moduleNotifyKeyUnlink(key, val, db->id, flags);
         /* We want to try to unblock any module clients or clients using a blocking XREADGROUP */
         signalDeletedKeyAsReady(db, key, val->type);
         /* Match the incrRefCount above. */
@@ -526,7 +527,9 @@ int dbGenericDeleteWithDictIndex(serverDb *db, robj *key, int async, int flags, 
             dbUntrackKeyWithVolatileItems(db, val);
         }
 
-        if (async) {
+        extStorageKeyRemoved(db, val);
+        /* A value on flash is NULL, so lazy free can't size it. */
+        if (async && extStorageIsMemoryOnly(val)) {
             freeObjAsync(key, val, db->id);
         } else {
             decrRefCount(val);
@@ -690,9 +693,9 @@ long long emptyData(int dbnum, int flags, void(callback)(hashtable *)) {
     /* bgIteration must be notified for flushall. */
     if (dbnum == -1) bgIteration_flushall();
 
-    /* The storage engine may still be reading values that are about to be freed.
-     * TODO(#51): values on flash are not deleted from the storage engine. */
-    extStorageSpillDrain();
+    /* Finish spills before freeing their values, and drain pending flash deletes.
+     * TODO(#51): FLUSH does not delete the flash records of the keys it removes. */
+    extStorageDrain();
 
     /* Fire the flushdb modules event. */
     moduleFireServerEvent(VALKEYMODULE_EVENT_FLUSHDB, VALKEYMODULE_SUBEVENT_FLUSHDB_START, &fi);
@@ -1825,6 +1828,12 @@ static void copyDbExpiry(serverDb *target, const serverDb *source) {
 int dbSwapDatabases(int id1, int id2) {
     if (id1 < 0 || id1 >= server.dbnum || id2 < 0 || id2 >= server.dbnum) return C_ERR;
     if (id1 == id2) return C_OK;
+
+    /* Finish pending deletes so a swapped-in key cannot collide with an
+     * existing reservation for its name.
+     * TODO(#50): Flash records still belong to their original DB IDs. */
+    extStorageDrain();
+
     serverDb *db1 = createDatabaseIfNeeded(id1);
     serverDb *db2 = createDatabaseIfNeeded(id2);
     serverDb aux = *db1;
@@ -1870,6 +1879,8 @@ int dbSwapDatabases(int id1, int id2) {
  * database (temp) as the main (active) database, the actual freeing of old database
  * (which will now be placed in the temp one) is done later. */
 void swapMainDbWithTempDb(serverDb **tempDb) {
+    /* Finish spills and pending flash deletes before replacing the databases. */
+    extStorageDrain();
     for (int i = 0; i < server.dbnum; i++) {
         if (tempDb[i] == NULL && server.db[i] == NULL) continue;
         if (tempDb[i] == NULL) tempDb[i] = createDatabase(i);

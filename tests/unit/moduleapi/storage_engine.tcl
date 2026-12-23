@@ -24,6 +24,10 @@ proc wait_for_flash {args} {
     }
 }
 
+proc ext_info {field} {
+    return [getInfoProperty [r info ext_storage] ext_storage_$field]
+}
+
 # Each entry is a storage engine name and the module that provides it. The
 # built-in mock needs no module.
 set storage_engines [list mock {} hellostorage $hellostorage]
@@ -66,18 +70,6 @@ foreach {engine module} $storage_engines {
             assert_morethan_equal [getInfoProperty $info ext_storage_total_num_items_fetched_from_storage] 20
         } {} {needs:debug}
 
-        test "$engine: a spilled key can be deleted and overwritten" {
-            r set gone [string repeat g 1000]
-            r set kept [string repeat k 1000]
-            r debug ext-storage spill gone
-            r debug ext-storage spill kept
-            wait_for_flash gone kept
-            assert_equal 1 [r del gone]
-            assert_equal 0 [r exists gone]
-            r set kept new
-            assert_equal new [r get kept]
-        } {} {needs:debug}
-
         test "$engine: PAUSE-FOREGROUND holds a finished spill until resumed" {
             r set held [string repeat h 1000]
             r debug ext-storage pause-foreground 1
@@ -103,6 +95,34 @@ foreach {engine module} $storage_engines {
     }
 }
 
+start_server [list tags {"modules" "ext-storage"} overrides [list loadmodule $hellostorage ext-storage-enabled yes ext-storage-engine hellostorage ext-storage-throttle-enabled no save ""]] {
+    test {hellostorage: DEL deletes a flash record without fetching its value} {
+        r set gone [string repeat g 1000]
+        r set kept [string repeat k 1000]
+        r config set maxmemory 1
+        wait_for_condition 100 50 {
+            [ext_info total_num_items_spilled_to_storage] == 2
+        } else {
+            fail "the two keys did not reach the storage engine"
+        }
+        r config set maxmemory 0
+
+        set fetched [ext_info total_num_items_fetched_from_storage]
+        set deleted [ext_info total_num_items_deleted_from_storage]
+        assert_equal 1 [r del gone]
+        assert_equal 0 [r exists gone]
+        wait_for_condition 100 50 {
+            [ext_info total_num_items_deleted_from_storage] == $deleted + 1
+        } else {
+            fail "the storage engine did not finish deleting the key"
+        }
+        assert_equal $fetched [ext_info total_num_items_fetched_from_storage]
+
+        assert_equal OK [r set kept new]
+        assert_equal new [r get kept]
+    }
+}
+
 # Invariant under test: the storage engine registration is dropped when the
 # module that made it fails OnLoad, so another module can register.
 start_server {tags {"modules" "ext-storage"}} {
@@ -120,5 +140,13 @@ start_server [list tags {"modules" "ext-storage"} overrides [list loadmodule $he
         assert_error "*module initialization failed*" {r module load $hooks noload}
         assert_error "*registered a storage engine*" {r module unload hellostorage}
         assert_equal [getInfoProperty [r info ext_storage] ext_storage_engine] hellostorage
+    }
+}
+
+start_server [list tags {"modules" "ext-storage"} overrides [list loadmodule $hooks ext-storage-enabled yes ext-storage-engine mock]] {
+    test {tiering preserves the module unlink event for an in-memory key} {
+        r set mem value
+        assert_equal 1 [r del mem]
+        assert_equal 1 [r hooks.event_count key-info-mem]
     }
 }
