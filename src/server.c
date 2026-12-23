@@ -5039,7 +5039,9 @@ int processCommand(client *c) {
 
 #ifdef USE_EXT_STORAGE
     /* Any pre command execution checks that require accessing a value must come after this call. */
-    if (extStorageBlockClientIfRequired(c)) return C_OK;
+    bool handled_for_storage = extStorageBlockClientIfRequired(c);
+    if (server.current_client == NULL || (handled_for_storage && c->flag.primary && c->flag.close_asap)) return C_ERR;
+    if (handled_for_storage) return C_OK;
 #endif
 
     /* Exec the command */
@@ -5051,6 +5053,9 @@ int processCommand(client *c) {
     } else {
         int flags = CMD_CALL_FULL;
         call(c, flags);
+#ifdef USE_EXT_STORAGE
+        if (server.current_client && c->flag.primary && c->flag.close_asap && c->flag.dont_cache_primary) return C_ERR;
+#endif
         if (listLength(server.ready_keys) && !isInsideYieldingLongCommand()) handleClientsBlockedOnKeys();
     }
     return C_OK;

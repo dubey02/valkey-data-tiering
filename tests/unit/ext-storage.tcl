@@ -905,6 +905,34 @@ if {$tiering_built} {
             r config set {*}$config
             if {$failed} {return -options $opts $err}
         }
+
+        test "Active expiry deletes a spilled TTL key without fetching it ($engine)" {
+            r flushall
+            set config [r config get maxmemory maxmemory-policy]
+            set info [r info ext_storage]
+            set fetched [getInfoProperty $info ext_storage_total_num_items_fetched_from_storage]
+            set deleted [getInfoProperty $info ext_storage_total_num_items_deleted_from_storage]
+            set spilled [spilled_keys]
+            r set expiring [string repeat x 4096] PX 3000
+            r config set maxmemory-policy noeviction maxmemory 1
+            set failed [catch {
+                wait_for_condition 50 50 {
+                    [spilled_keys] == $spilled + 1 && [r dbsize] == 1
+                } else {
+                    fail_with_state "the key did not spill before its TTL elapsed"
+                }
+            } err opts]
+            r config set {*}$config
+            if {$failed} {return -options $opts $err}
+
+            wait_for_condition 100 50 {
+                [r dbsize] == 0 &&
+                [getInfoProperty [r info ext_storage] ext_storage_total_num_items_deleted_from_storage] == $deleted + 1
+            } else {
+                fail_with_state "active expiry did not delete the key from flash"
+            }
+            assert_equal $fetched [getInfoProperty [r info ext_storage] ext_storage_total_num_items_fetched_from_storage]
+        }
     }
     file delete -force $path
 

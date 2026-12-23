@@ -40,6 +40,7 @@
 #include "cluster_migrateslots.h"
 #include "util.h"
 #include "bgiteration.h"
+#include "ext_storage.h"
 
 /*-----------------------------------------------------------------------------
  * Incremental collection of expired keys.
@@ -67,7 +68,9 @@ static double avg_ttl_factor[16] = {0.98, 0.9604, 0.941192, 0.922368, 0.903921, 
 int activeExpireCycleTryExpire(serverDb *db, robj *val, mstime_t now, int didx) {
     mstime_t t = objectGetExpire(val);
     serverAssert(t >= 0);
-    if (now > t) {
+    if (now > t || extStorageIsFlashDeleteComplete(val)) {
+        extStorageExpireResult result = extStorageStartActiveExpiry(db, val);
+        if (result != EXT_STORAGE_EXPIRE_NOW) return result == EXT_STORAGE_EXPIRE_STARTED;
         enterExecutionUnit(1, 0);
         sds key = objectGetKey(val);
         robj *keyobj = createStringObject(key, sdslen(key));
@@ -573,7 +576,7 @@ void expireReplicaKeys(void) {
                 robj *expire = db == NULL ? NULL : dbFindExpiresWithDictIndex(db, keyname, didx);
                 int expired = 0;
 
-                if (expire && activeExpireCycleTryExpire(db, expire, start, didx)) {
+                if (expire && extStorageIsMemoryOnly(expire) && activeExpireCycleTryExpire(db, expire, start, didx)) {
                     expired = 1;
                     /* Propagate the DEL (writable replicas do not propagate anything to other replicas,
                      * but they might propagate to AOF) and trigger module hooks. */

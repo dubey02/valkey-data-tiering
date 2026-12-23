@@ -1307,19 +1307,23 @@ TEST_F(SpillSelectTest, SkipsModuleKeys) {
     EXPECT_EQ(extStorageSpillSelectCandidate(&dbid), candidate);
 }
 
-/* Expiry deletes keys without checking where their values are, so a key with a
- * TTL is never spilled, expired or not, however cold it is. */
-TEST_F(SpillSelectTest, SkipsKeysWithATtl) {
+TEST_F(SpillSelectTest, SpillsUnexpiredTtlKeysOnAStandalonePrimary) {
     usePolicy(MAXMEMORY_ALLKEYS_LRU);
     server.maxmemory_samples = 64; /* sample every key in one pass */
     server.cmd_time_snapshot = mstime();
     objectSetLRUOrLFU(addRawKeyWithExpire("expired", server.cmd_time_snapshot - 1000), -1, 5000);
-    objectSetLRUOrLFU(addRawKeyWithExpire("live", server.cmd_time_snapshot + 3600 * 1000), -1, 4000);
+    robj *live = addRawKeyWithExpire("live", server.cmd_time_snapshot + 3600 * 1000);
+    objectSetLRUOrLFU(live, -1, 4000);
     robj *no_ttl = addRawKey("no_ttl");
     objectSetLRUOrLFU(no_ttl, -1, 10);
 
     int dbid = -1;
+    EXPECT_EQ(extStorageSpillSelectCandidate(&dbid), live);
+
+    char primary[] = "primary";
+    server.primary_host = primary;
     EXPECT_EQ(extStorageSpillSelectCandidate(&dbid), no_ttl);
+    server.primary_host = NULL;
 }
 
 /* Field expiry reads and changes the hash's value, so it has to stay in DRAM. */
@@ -3181,6 +3185,33 @@ TEST_F(BlockClientTest, ADelOfAKeyWithADeferredFetchWaitsForTheFetch) {
     EXPECT_EQ(infoField("ext_storage_total_num_items_deleted_from_storage:"), 0u);
     raxFree(server.clients_index);
     server.clients_index = NULL;
+}
+
+TEST_F(BlockClientTest, ActiveFlashExpiryFinishesDuringAClientWritePause) {
+    server.cmd_time_snapshot = mstime() - 2000;
+    robj *entry = addRawKeyWithExpire("a", server.cmd_time_snapshot + 1000);
+    spill(entry);
+    server.cmd_time_snapshot = mstime();
+    client *get = makeClient("get a");
+    ASSERT_EQ(extStorageStartActiveExpiry(get->db, entry), EXT_STORAGE_EXPIRE_STARTED);
+    EXPECT_EQ(getStorageState(entry), STORAGE_STATE_COPYING_TO_MEMORY);
+    ASSERT_TRUE(extStorageBlockClientIfRequired(get));
+    EXPECT_EQ(numFetching(), 0u);
+
+    startKeyDeletes();
+    server.postponed_clients = listCreate();
+    pauseActions(PAUSE_BY_CLIENT_COMMAND, LLONG_MAX, PAUSE_ACTIONS_CLIENT_WRITE_SET);
+    extStorageBeforeSleep();
+
+    EXPECT_TRUE(isPausedActions(PAUSE_ACTION_CLIENT_WRITE));
+    EXPECT_FALSE(keyExists("a"));
+    EXPECT_EQ(dbFindExpires(get->db, (sds)objectGetVal(get->argv[1])), nullptr);
+    EXPECT_FALSE(isBlocked(get));
+
+    unpauseActions(PAUSE_BY_CLIENT_COMMAND);
+    listRelease(server.postponed_clients);
+    server.postponed_clients = NULL;
+    endKeyDeletes();
 }
 
 TEST_F(BlockClientTest, ADetachedDeleteReservesTheNameUntilItsCompletionIsPolled) {
