@@ -458,7 +458,7 @@ static void handleDeleteCompletion(const storageCompletion *completion) {
     robj *entry = request->request.entry;
     serverAssert(completion->db_id < ext_storage.num_databases);
     serverAssert(hashtableDelete(ext_storage.pending_deletes[completion->db_id], objectGetKey(entry)));
-    /* Active expiry keeps its entry linked and in transit. A detached delete leaves it ONLY_FLASH. */
+    /* Expiry keeps its entry linked and in transit. A detached delete leaves it ONLY_FLASH. */
     if (getStorageState(entry) == STORAGE_STATE_COPYING_TO_MEMORY) {
         setStorageState(entry, STORAGE_STATE_PENDING_DELETION);
         if (dbFind(server.db[completion->db_id], objectGetKey(entry)) == entry) {
@@ -1177,7 +1177,9 @@ static void handleGetCompletion(const storageCompletion *completion) {
 #define MAX_NUM_KEYS_FOR_STACK_BUFFER 16
 
 static storageStatus submitDelete(int dbid, robj *entry) {
-    serverAssert(getStorageState(entry) == STORAGE_STATE_ONLY_FLASH);
+    storageState state = getStorageState(entry);
+    serverAssert(state == STORAGE_STATE_ONLY_FLASH ||
+                 (state == STORAGE_STATE_COPYING_TO_MEMORY && pendingDeleteExists(dbid, entry)));
     deleteRequest *req = zcalloc(sizeof(*req));
     req->request.entry = entry;
     sds name = objectGetKey(entry);
@@ -1199,15 +1201,21 @@ static bool trySubmitDelete(int dbid, robj *entry) {
            canSubmitDelete() && submitDelete(dbid, entry) == STORAGE_OK;
 }
 
+static bool startExpiryDelete(serverDb *db, robj *entry, bool allow_defer) {
+    if (getStorageState(entry) != STORAGE_STATE_ONLY_FLASH) return false;
+    bool submitted = trySubmitDelete(db->id, entry);
+    if (!submitted && !allow_defer) return false;
+
+    reserveDelete(db->id, entry);
+    setStorageState(entry, STORAGE_STATE_COPYING_TO_MEMORY);
+    if (!submitted) deferRequest(db->id, entry, true);
+    return true;
+}
+
 extStorageExpireResult extStorageStartActiveExpiry(serverDb *db, robj *entry) {
     if (!ext_storage.open) return EXT_STORAGE_EXPIRE_NOW;
     if (extStorageIsMemoryOnly(entry) || extStorageIsFlashDeleteComplete(entry)) return EXT_STORAGE_EXPIRE_NOW;
-    if (getStorageState(entry) != STORAGE_STATE_ONLY_FLASH || !trySubmitDelete(db->id, entry)) {
-        return EXT_STORAGE_EXPIRE_LATER;
-    }
-    reserveDelete(db->id, entry);
-    setStorageState(entry, STORAGE_STATE_COPYING_TO_MEMORY);
-    return EXT_STORAGE_EXPIRE_STARTED;
+    return startExpiryDelete(db, entry, false) ? EXT_STORAGE_EXPIRE_STARTED : EXT_STORAGE_EXPIRE_LATER;
 }
 
 /* True when the command of 'c' removes its keys without reading them.
@@ -1258,17 +1266,34 @@ bool extStorageBlockClientIfRequired(client *c) {
     robj **keys = numkeys <= MAX_NUM_KEYS_FOR_STACK_BUFFER ? stackbuf : zmalloc(sizeof(robj *) * numkeys);
     int n = 0;
     bool is_delete = isDeleteWithoutValue(c);
+    /* WATCH and MEMORY USAGE inspect metadata without triggering passive expiry. */
+    bool can_expire = !c->flag.multi && !mustObeyClient(c) && !server.execution_nesting &&
+                      !server.lazy_expire_disabled && !(c->cmd->flags & CMD_MODULE) &&
+                      c->cmd->group != COMMAND_GROUP_SCRIPTING &&
+                      c->cmd->proc != watchCommand && c->cmd->proc != memoryCommand &&
+                      c->cmd->proc != moveCommand && c->cmd->proc != copyCommand;
+    mstime_t now = 0;
     for (int i = 0; i < numkeys; i++) {
         robj *key = c->argv[result.keys[i].pos];
         robj *item = dbFind(c->db, objectGetVal(key));
         if (item == NULL) continue;
         switch (getStorageState(item)) {
         case STORAGE_STATE_ONLY_MEMORY: continue;
-        case STORAGE_STATE_ONLY_FLASH:
+        case STORAGE_STATE_ONLY_FLASH: {
             /* DEL and UNLINK can unlink a flash-only entry directly. */
             if (is_delete) continue;
+            mstime_t expires_at = objectGetExpire(item);
+            if (can_expire && expires_at != EXPIRY_NONE) {
+                /* call() has yet to set this command's time snapshot. */
+                if (now == 0) now = mstime();
+                if (now > expires_at && getExpirationPolicyWithFlags(0) == POLICY_DELETE_EXPIRED &&
+                    startExpiryDelete(c->db, item, true)) {
+                    break;
+                }
+            }
             submitFetchOrDefer(c->db->id, item);
             break;
+        }
         case STORAGE_STATE_COPYING_TO_FLASH:
         case STORAGE_STATE_COPYING_TO_MEMORY:
         case STORAGE_STATE_PENDING_DELETION:

@@ -3221,6 +3221,35 @@ TEST_F(BlockClientTest, ACommandWaitsUntilActiveExpiryRemovesTheKey) {
     endKeyDeletes();
 }
 
+TEST_F(BlockClientTest, GetAndSetWaitForOnePassiveExpiryDeleteWhenTheQueueIsFull) {
+    server.cmd_time_snapshot = mstime() - 2000;
+    robj *entry = addRawKeyWithExpire("a", server.cmd_time_snapshot + 1000);
+    spill(entry);
+    fillEngineQueue();
+    client *set = makeClient("set a replacement");
+    client *get = makeClient("get a");
+    startKeyDeletes();
+
+    EXPECT_TRUE(extStorageBlockClientIfRequired(set));
+    EXPECT_TRUE(extStorageBlockClientIfRequired(get));
+    EXPECT_TRUE(isBlocked(set));
+    EXPECT_TRUE(isBlocked(get));
+    EXPECT_EQ(getStorageState(entry), STORAGE_STATE_COPYING_TO_MEMORY);
+    EXPECT_EQ(infoField("ext_storage_num_keys_pending_deletion:"), 1u);
+    EXPECT_EQ(infoField("ext_storage_num_items_deleting_from_storage:"), 0u);
+    EXPECT_EQ(numDeferred(), 0u);
+
+    for (int i = 0; i < 32 && isBlocked(set); i++) extStorageBeforeSleep();
+    EXPECT_FALSE(isBlocked(set));
+    EXPECT_FALSE(isBlocked(get));
+    EXPECT_FALSE(keyExists("a"));
+    EXPECT_EQ(dbFindExpires(get->db, (sds)objectGetVal(get->argv[1])), nullptr);
+    EXPECT_EQ(infoField("ext_storage_total_num_items_deleted_from_storage:"), 1u);
+    EXPECT_EQ(infoField("ext_storage_num_keys_pending_deletion:"), 0u);
+    EXPECT_EQ(numFetched(), 0u);
+    endKeyDeletes();
+}
+
 TEST_F(BlockClientTest, ADetachedDeleteReservesTheNameUntilItsCompletionIsPolled) {
     addFlashKey("a");
     client *del = makeClient("del a");
