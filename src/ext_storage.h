@@ -24,6 +24,12 @@ static inline bool extStorageThrottleBandIsValid(void) {
             server.ext_storage_throttle_start_percent < server.ext_storage_throttle_max_percent);
 }
 
+typedef enum {
+    EXT_STORAGE_EXPIRE_NOW,     /* The entry can be unlinked. */
+    EXT_STORAGE_EXPIRE_STARTED, /* A flash delete was submitted. */
+    EXT_STORAGE_EXPIRE_LATER,   /* Retry on a later active expiry scan. */
+} extStorageExpireResult;
+
 #ifdef USE_EXT_STORAGE
 
 #include "storage/storage.h"
@@ -77,14 +83,30 @@ static inline bool extStorageIsMemoryOnly(const robj *o) {
     return o->storage_state == STORAGE_STATE_ONLY_MEMORY;
 }
 
+static inline bool extStorageIsFlashDeleteComplete(const robj *o) {
+    return o->storage_state == STORAGE_STATE_PENDING_DELETION;
+}
+
+/* An ordinary lookup cannot unlink an expiry-owned entry before completion. */
+static inline bool extStorageIsInTransit(const robj *o) {
+    return o->storage_state == STORAGE_STATE_COPYING_TO_FLASH || o->storage_state == STORAGE_STATE_COPYING_TO_MEMORY;
+}
+
+/* Submit a flash delete from active expiry or let the scanner unlink directly. */
+extStorageExpireResult extStorageStartActiveExpiry(serverDb *db, robj *entry);
+
 /* Starts fetches for spilled keys and blocks the client. Returns true if blocked. */
 bool extStorageBlockClientIfRequired(client *c);
 
 /* Spills cold keys to free mem_tofree. Returns false when writes must be rejected. */
 bool extStorageSpillOverMaxmemory(size_t mem_tofree);
 
-/* Waits for every spill in flight to finish. Any DEBUG pause is lifted first. */
-void extStorageSpillDrain(void);
+/* Waits for every spill and delete in flight to finish. Any DEBUG pause is
+ * lifted first. */
+void extStorageDrain(void);
+
+/* Schedules a flash delete for an unlinked key. */
+void extStorageKeyRemoved(serverDb *db, robj *val);
 
 /* Whether ext-storage-spill-policy and an LRU or LFU maxmemory-policy disagree. */
 bool extStorageSpillPolicyConflicts(void);
@@ -101,11 +123,28 @@ static inline bool extStorageIsMemoryOnly(const robj *o) {
     UNUSED(o);
     return true;
 }
+static inline bool extStorageIsFlashDeleteComplete(const robj *o) {
+    UNUSED(o);
+    return false;
+}
+static inline bool extStorageIsInTransit(const robj *o) {
+    UNUSED(o);
+    return false;
+}
+static inline extStorageExpireResult extStorageStartActiveExpiry(serverDb *db, robj *entry) {
+    UNUSED(db);
+    UNUSED(entry);
+    return EXT_STORAGE_EXPIRE_NOW;
+}
 static inline bool extStorageSpillOverMaxmemory(size_t mem_tofree) {
     UNUSED(mem_tofree);
     return true;
 }
-static inline void extStorageSpillDrain(void) {
+static inline void extStorageDrain(void) {
+}
+static inline void extStorageKeyRemoved(serverDb *db, robj *val) {
+    UNUSED(db);
+    UNUSED(val);
 }
 
 #endif /* USE_EXT_STORAGE */
