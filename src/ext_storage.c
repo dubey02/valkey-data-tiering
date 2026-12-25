@@ -1219,6 +1219,29 @@ static bool isDeleteWithoutValue(client *c) {
     return !c->flag.multi && !mustObeyClient(c);
 }
 
+/* Returns the destination key of a MOVE or COPY to another DB when its entry
+ * there is in transit. Lookup hides such an entry once it has expired, so the
+ * command would add the key a second time.
+ * TODO(#50): a destination on flash in another DB is not fetched. */
+static robj *crossDbKeyInTransit(client *c) {
+    long long dbid = c->db->id;
+    robj *key;
+    if (c->cmd->proc == moveCommand) {
+        key = c->argv[1];
+        getLongLongFromObject(c->argv[2], &dbid);
+    } else if (c->cmd->proc == copyCommand) {
+        key = c->argv[2];
+        for (int j = 3; j + 1 < c->argc; j++) {
+            if (!strcasecmp(objectGetVal(c->argv[j]), "db")) getLongLongFromObject(c->argv[j + 1], &dbid);
+        }
+    } else {
+        return NULL;
+    }
+    if (dbid < 0 || dbid >= server.dbnum || dbid == c->db->id || server.db[dbid] == NULL) return NULL;
+    robj *entry = dbFind(server.db[dbid], objectGetVal(key));
+    return entry && extStorageIsInTransit(entry) ? key : NULL;
+}
+
 /* Returns true if the client was blocked and the command must not run now.
  * TODO(#45): keys fetched while a MULTI command is queued can be spilled again
  * before EXEC, which has no keys of its own to block on. */
@@ -1256,6 +1279,9 @@ bool extStorageBlockClientIfRequired(client *c) {
         }
         keys[n++] = key;
     }
+    /* The keys above are looked up in the client's own DB. */
+    robj *other = n == 0 ? crossDbKeyInTransit(c) : NULL;
+    if (other) keys[n++] = other;
     if (n > 0) blockClientInUseOnKeys(c, n, keys); /* All the keys that spilled. */
 
     if (keys != stackbuf) zfree(keys);

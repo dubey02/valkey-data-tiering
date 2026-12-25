@@ -695,6 +695,10 @@ long long emptyData(int dbnum, int flags, void(callback)(hashtable *)) {
     /* bgIteration must be notified for flushall. */
     if (dbnum == -1) bgIteration_flushall();
 
+    /* Finish spills before freeing their values, and drain pending flash deletes.
+     * TODO(#51): FLUSH does not delete the flash records of the keys it removes. */
+    extStorageDrain();
+
     /* Fire the flushdb modules event. */
     moduleFireServerEvent(VALKEYMODULE_EVENT_FLUSHDB, VALKEYMODULE_SUBEVENT_FLUSHDB_START, &fi);
 
@@ -711,9 +715,7 @@ long long emptyData(int dbnum, int flags, void(callback)(hashtable *)) {
         clusterHandleFlushDuringSlotMigration();
     }
 
-    /* Release storage references before the old entries can go to lazy free.
-     * TODO(#51): FLUSH does not delete the flash records of the keys it removes. */
-    extStorageDrain();
+    /* Empty the database structure. */
     removed = emptyDbStructure(server.db, dbnum, async, callback);
 
     if (hotkeysEnabled()) {
@@ -1593,21 +1595,6 @@ void renamenxCommand(client *c) {
     renameGenericCommand(c, 1);
 }
 
-/* An expired entry the storage engine still owns stays linked, and lookup
- * hides it. Wait for its request to complete before using the name.
- * TODO(#50): a cross-DB destination is not in the storage command key scan. */
-static bool waitForExpiredDestination(client *c, serverDb *dst, robj *key) {
-    if (!extStorageIsActive() || c->db == dst) return false;
-    robj *entry = dbFind(dst, objectGetVal(key));
-    if (entry == NULL || !extStorageIsInTransit(entry) || !keyIsExpired(dst, key)) return false;
-    if (c->flag.deny_blocking || !c->flag.pending_command) {
-        addReplyError(c, "cross-DB destination has storage work pending");
-    } else {
-        blockClientInUseOnKeys(c, 1, &key);
-    }
-    return true;
-}
-
 void moveCommand(client *c) {
     robj *o;
     serverDb *src, *dst;
@@ -1650,8 +1637,6 @@ void moveCommand(client *c) {
         addReplyErrorObject(c, shared.sameobjecterr);
         return;
     }
-
-    if (waitForExpiredDestination(c, dst, c->argv[1])) return;
 
     /* Check if the element exists and get a reference */
     o = lookupKeyWrite(c->db, c->argv[1]);
@@ -1726,8 +1711,6 @@ void copyCommand(client *c) {
         addReplyErrorObject(c, shared.sameobjecterr);
         return;
     }
-
-    if (waitForExpiredDestination(c, dst, newkey)) return;
 
     /* Check if the element exists and get a reference */
     o = lookupKeyRead(c->db, key);
@@ -2211,7 +2194,7 @@ size_t dbReclaimExpiredFields(robj *o, serverDb *db, mstime_t now, unsigned long
 static int objectIsExpired(robj *val) {
     /* Don't expire anything while loading. It will be done later. */
     if (server.loading) return 0;
-    if (!extStorageIsFlashDeleteComplete(val) && !timestampIsExpired(objectGetExpire(val))) return 0;
+    if (!timestampIsExpired(objectGetExpire(val))) return 0;
     if (server.primary_host == NULL && server.import_mode) {
         if (server.current_client && server.current_client->flag.import_source) return 0;
     }
@@ -2221,8 +2204,8 @@ static int objectIsExpired(robj *val) {
 static int keyIsExpiredWithDictIndexImpl(serverDb *db, robj *key, int dict_index) {
     /* Don't expire anything while loading. It will be done later. */
     if (server.loading) return 0;
-    robj *entry = dbFindExpiresWithDictIndex(db, objectGetVal(key), dict_index);
-    return entry && (extStorageIsFlashDeleteComplete(entry) || timestampIsExpired(objectGetExpire(entry)));
+    mstime_t when = getExpireWithDictIndex(db, key, dict_index);
+    return timestampIsExpired(when) ? 1 : 0;
 }
 
 /* Check if the key is expired. */
@@ -2245,8 +2228,11 @@ int keyIsExpired(serverDb *db, robj *key) {
 /* val is optional. Pass NULL if val is not yet fetched from the database. */
 static keyStatus expireIfNeededWithDictIndex(serverDb *db, robj *key, robj *val, int flags, int dict_index) {
     if (server.lazy_expire_disabled) return KEY_VALID;
-    if (val == NULL) val = dbFindExpiresWithDictIndex(db, objectGetVal(key), dict_index);
-    if (val == NULL || !objectIsExpired(val)) return KEY_VALID;
+    if (val != NULL) {
+        if (!objectIsExpired(val)) return KEY_VALID;
+    } else {
+        if (!keyIsExpiredWithDictIndexImpl(db, key, dict_index)) return KEY_VALID;
+    }
     expirationPolicy policy = getExpirationPolicyWithFlags(flags);
     if (policy == POLICY_IGNORE_EXPIRE) /* Ignore keys expiration. treat all keys as valid. */
         return KEY_VALID;
@@ -2254,7 +2240,10 @@ static keyStatus expireIfNeededWithDictIndex(serverDb *db, robj *key, robj *val,
         return KEY_EXPIRED;
 
     /* The entry stays linked while the storage engine owns it. */
-    if (extStorageIsInTransit(val)) return KEY_EXPIRED;
+    if (extStorageIsActive()) {
+        if (val == NULL) val = dbFindExpiresWithDictIndex(db, objectGetVal(key), dict_index);
+        if (extStorageIsInTransit(val)) return KEY_EXPIRED;
+    }
 
     /* The key needs to be converted from static to heap before deleted */
     int static_key = key->refcount == OBJ_STATIC_REFCOUNT;
