@@ -3187,7 +3187,9 @@ TEST_F(BlockClientTest, ADelOfAKeyWithADeferredFetchWaitsForTheFetch) {
     server.clients_index = NULL;
 }
 
-TEST_F(BlockClientTest, ActiveFlashExpiryFinishesDuringAClientWritePause) {
+/* The flash delete can complete while expiry is paused. The key stays linked
+ * until it may be removed, and a command on it waits for that. */
+TEST_F(BlockClientTest, ACommandWaitsUntilActiveExpiryRemovesTheKey) {
     server.cmd_time_snapshot = mstime() - 2000;
     robj *entry = addRawKeyWithExpire("a", server.cmd_time_snapshot + 1000);
     spill(entry);
@@ -3203,12 +3205,17 @@ TEST_F(BlockClientTest, ActiveFlashExpiryFinishesDuringAClientWritePause) {
     pauseActions(PAUSE_BY_CLIENT_COMMAND, LLONG_MAX, PAUSE_ACTIONS_CLIENT_WRITE_SET);
     extStorageBeforeSleep();
 
-    EXPECT_TRUE(isPausedActions(PAUSE_ACTION_CLIENT_WRITE));
+    EXPECT_EQ(infoField("ext_storage_total_num_items_deleted_from_storage:"), 1u);
+    EXPECT_TRUE(keyExists("a"));
+    EXPECT_TRUE(isBlocked(get));
+
+    unpauseActions(PAUSE_BY_CLIENT_COMMAND);
+    extStorageBeforeSleep();
+
     EXPECT_FALSE(keyExists("a"));
     EXPECT_EQ(dbFindExpires(get->db, (sds)objectGetVal(get->argv[1])), nullptr);
     EXPECT_FALSE(isBlocked(get));
 
-    unpauseActions(PAUSE_BY_CLIENT_COMMAND);
     listRelease(server.postponed_clients);
     server.postponed_clients = NULL;
     endKeyDeletes();

@@ -461,7 +461,6 @@ void setKey(client *c, serverDb *db, robj *key, robj **valref, int flags) {
  * The function makes sure to return keys not already expired. */
 robj *dbRandomKey(serverDb *db) {
     int maxtries = 100;
-    int transit_tries = 100;
     int allvolatile = kvstoreSize(db->keys) == kvstoreSize(db->expires);
 
     while (1) {
@@ -473,8 +472,8 @@ robj *dbRandomKey(serverDb *db) {
         sds key = objectGetKey(valkey);
         robj *keyobj = createStringObject(key, sdslen(key));
         if (objectIsExpired(valkey)) {
-            bool retained_by_policy = server.primary_host || server.import_mode || isPausedActions(PAUSE_ACTION_EXPIRE);
-            if (allvolatile && retained_by_policy && --maxtries == 0) {
+            /* An expired key stays linked while the storage engine owns it. */
+            if (allvolatile && (server.primary_host || server.import_mode || isPausedActions(PAUSE_ACTION_EXPIRE) || extStorageIsInTransit(valkey)) && --maxtries == 0) {
                 /* If the DB is composed only of keys with an expire set,
                  * it could happen that all the keys are already logically
                  * expired in the replica, so the function cannot stop because
@@ -483,17 +482,10 @@ robj *dbRandomKey(serverDb *db) {
                  * To prevent the infinite loop we do some tries, but if there
                  * are the conditions for an infinite loop, eventually we
                  * return a key name that may be already expired. */
-                if (!extStorageIsInTransit(valkey) && !extStorageIsFlashDeleteComplete(valkey)) return keyobj;
-                decrRefCount(keyobj);
-                return NULL;
+                return keyobj;
             }
-            keyStatus status = expireIfNeededWithDictIndex(db, keyobj, valkey, 0, randomDictIndex);
-            if (status != KEY_VALID) {
+            if (expireIfNeededWithDictIndex(db, keyobj, valkey, 0, randomDictIndex) != KEY_VALID) {
                 decrRefCount(keyobj);
-                /* A key with storage I/O pending may remain in the table. */
-                if (status == KEY_EXPIRED &&
-                    (extStorageIsInTransit(valkey) || extStorageIsFlashDeleteComplete(valkey)) &&
-                    --transit_tries == 0) return NULL;
                 continue; /* search for another key. This expired. */
             }
         }
@@ -1601,18 +1593,17 @@ void renamenxCommand(client *c) {
     renameGenericCommand(c, 1);
 }
 
-/* Cross-DB destinations bypass the storage command key scan. Do not
- * overwrite an entry still owned by a spill or an expiry delete. */
-static bool rejectInFlightDestination(client *c, serverDb *dst, robj *key) {
+/* An expired entry the storage engine still owns stays linked, and lookup
+ * hides it. Wait for its request to complete before using the name.
+ * TODO(#50): a cross-DB destination is not in the storage command key scan. */
+static bool waitForExpiredDestination(client *c, serverDb *dst, robj *key) {
     if (!extStorageIsActive() || c->db == dst) return false;
     robj *entry = dbFind(dst, objectGetVal(key));
-    if (entry == NULL || (!extStorageIsInTransit(entry) && !extStorageIsFlashDeleteComplete(entry))) return false;
-    if (c->flag.primary) {
-        /* Replay cannot acknowledge an operation it could not apply. */
-        c->flag.dont_cache_primary = 1;
-        freeClientAsync(c);
-    } else {
+    if (entry == NULL || !extStorageIsInTransit(entry) || !keyIsExpired(dst, key)) return false;
+    if (c->flag.deny_blocking || !c->flag.pending_command) {
         addReplyError(c, "cross-DB destination has storage work pending");
+    } else {
+        blockClientInUseOnKeys(c, 1, &key);
     }
     return true;
 }
@@ -1660,7 +1651,7 @@ void moveCommand(client *c) {
         return;
     }
 
-    if (rejectInFlightDestination(c, dst, c->argv[1])) return;
+    if (waitForExpiredDestination(c, dst, c->argv[1])) return;
 
     /* Check if the element exists and get a reference */
     o = lookupKeyWrite(c->db, c->argv[1]);
@@ -1736,7 +1727,7 @@ void copyCommand(client *c) {
         return;
     }
 
-    if (rejectInFlightDestination(c, dst, newkey)) return;
+    if (waitForExpiredDestination(c, dst, newkey)) return;
 
     /* Check if the element exists and get a reference */
     o = lookupKeyRead(c->db, key);
@@ -2262,7 +2253,7 @@ static keyStatus expireIfNeededWithDictIndex(serverDb *db, robj *key, robj *val,
     else if (policy == POLICY_KEEP_EXPIRED) /* Treat expired keys as invalid, but do not delete them. */
         return KEY_EXPIRED;
 
-    /* Keep the old entry while storage owns a spill, fetch, or active delete. */
+    /* The entry stays linked while the storage engine owns it. */
     if (extStorageIsInTransit(val)) return KEY_EXPIRED;
 
     /* The key needs to be converted from static to heap before deleted */
