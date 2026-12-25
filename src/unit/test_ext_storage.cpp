@@ -28,7 +28,7 @@ extern "C" {
 #include "storage/storage.h"
 #include "storage/storage_flashcache.h"
 #include "storage/storage_mock.h"
-void fetchItem(serverDb *db, robj *key);
+void submitFetchOrDefer(int dbid, robj *o);
 extern hashtableType commandSetType;
 void streamFreeCG(streamCG *cg);
 void createSharedObjects(void);
@@ -1307,19 +1307,23 @@ TEST_F(SpillSelectTest, SkipsModuleKeys) {
     EXPECT_EQ(extStorageSpillSelectCandidate(&dbid), candidate);
 }
 
-/* Expiry deletes keys without checking where their values are, so a key with a
- * TTL is never spilled, expired or not, however cold it is. */
-TEST_F(SpillSelectTest, SkipsKeysWithATtl) {
+TEST_F(SpillSelectTest, SpillsUnexpiredTtlKeysOnAStandalonePrimary) {
     usePolicy(MAXMEMORY_ALLKEYS_LRU);
     server.maxmemory_samples = 64; /* sample every key in one pass */
     server.cmd_time_snapshot = mstime();
     objectSetLRUOrLFU(addRawKeyWithExpire("expired", server.cmd_time_snapshot - 1000), -1, 5000);
-    objectSetLRUOrLFU(addRawKeyWithExpire("live", server.cmd_time_snapshot + 3600 * 1000), -1, 4000);
+    robj *live = addRawKeyWithExpire("live", server.cmd_time_snapshot + 3600 * 1000);
+    objectSetLRUOrLFU(live, -1, 4000);
     robj *no_ttl = addRawKey("no_ttl");
     objectSetLRUOrLFU(no_ttl, -1, 10);
 
     int dbid = -1;
+    EXPECT_EQ(extStorageSpillSelectCandidate(&dbid), live);
+
+    char primary[] = "primary";
+    server.primary_host = primary;
     EXPECT_EQ(extStorageSpillSelectCandidate(&dbid), no_ttl);
+    server.primary_host = NULL;
 }
 
 /* Field expiry reads and changes the hash's value, so it has to stay in DRAM. */
@@ -2411,17 +2415,19 @@ class FetchCompletionTest : public SpillSelectTest {
 
     /* Submits a fetch the way a blocked command does. */
     void startFetch(robj *entry, int dbid = 0) {
-        sds key = objectGetKey(entry);
-        robj *k = createStringObject(key, sdslen(key));
-        fetchItem(server.db[dbid], k);
-        decrRefCount(k); /* the fetch holds the entry, not this key */
+        submitFetchOrDefer(dbid, entry);
     }
 
-    /* Queues deletes until the engine refuses one, so the next request gets
-     * STORAGE_WOULDBLOCK. Their completions are harmless for extStorageDeinit. */
+    /* Queues spills until the storage engine refuses one, so the next request
+     * gets STORAGE_WOULDBLOCK. Their completions are handled as usual. */
     void fillEngineQueue() {
+        char name[32];
         storageStatus st;
-        while ((st = engine->del_async(0, "filler", 6, nullptr)) == STORAGE_OK);
+        int i = 0;
+        do {
+            snprintf(name, sizeof(name), "filler:%d", i++);
+            st = extStorageSpillItem(0, addRawKey(name));
+        } while (st == STORAGE_OK);
         ASSERT_EQ(st, STORAGE_WOULDBLOCK);
     }
 
@@ -2970,7 +2976,7 @@ TEST_F(BlockClientTest, AFetchIsDeferredWhenTheQueueIsFullAndRunsLater) {
 
     EXPECT_TRUE(extStorageBlockClientIfRequired(c));
     EXPECT_TRUE(isBlocked(c));
-    EXPECT_EQ(getStorageState(a), STORAGE_STATE_ONLY_FLASH);
+    EXPECT_EQ(getStorageState(a), STORAGE_STATE_COPYING_TO_MEMORY);
     EXPECT_EQ(numDeferred(), 1u);
     EXPECT_EQ(numFetching(), 0u);
 
@@ -3054,7 +3060,7 @@ TEST_F(BlockClientTest, DeferredFetchesRunBeforeSpills) {
     waitForFetches(c);
     EXPECT_FALSE(isBlocked(c));
     EXPECT_EQ(getStorageState(a), STORAGE_STATE_ONLY_MEMORY);
-    extStorageSpillDrain();
+    extStorageDrain();
 }
 
 /* Deferred fetches go in by age, and only as far as the free slots reach. The
@@ -3076,7 +3082,7 @@ TEST_F(BlockClientTest, DeferredFetchesRetryInArrivalOrderUntilTheQueueIsFullAga
     EXPECT_EQ(numDeferred(), 1u);
     EXPECT_EQ(numFetching(), 1u);
     EXPECT_EQ(getStorageState(a), STORAGE_STATE_COPYING_TO_MEMORY);
-    EXPECT_EQ(getStorageState(b), STORAGE_STATE_ONLY_FLASH);
+    EXPECT_EQ(getStorageState(b), STORAGE_STATE_COPYING_TO_MEMORY); /* still waiting */
     EXPECT_TRUE(isBlocked(ca));
     EXPECT_TRUE(isBlocked(cb));
 
@@ -3090,9 +3096,10 @@ TEST_F(BlockClientTest, DeferredFetchesRetryInArrivalOrderUntilTheQueueIsFullAga
 }
 
 /* A deferred fetch whose client went away is dropped at shutdown. Nothing is
- * left to wake and nothing was handed to the storage engine. */
+ * left to wake and nothing was handed to the storage engine. Its key goes back
+ * to ONLY_FLASH. */
 TEST_F(BlockClientTest, ShutdownDropsADeferredFetchAfterItsClientIsFreed) {
-    addFlashKey("a");
+    robj *a = addFlashKey("a");
     client *c = makeClient("get a");
     fillEngineQueue();
     EXPECT_TRUE(extStorageBlockClientIfRequired(c));
@@ -3103,6 +3110,7 @@ TEST_F(BlockClientTest, ShutdownDropsADeferredFetchAfterItsClientIsFreed) {
 
     extStorageDeinit(); /* TearDown's call is then a no-op */
     EXPECT_FALSE(c->flag.unblocked);
+    EXPECT_EQ(getStorageState(a), STORAGE_STATE_ONLY_FLASH);
 }
 
 /* The age of the oldest deferred fetch is 0 with none waiting. */
@@ -3152,6 +3160,129 @@ TEST_F(BlockClientTest, ADeferredFetchInAnotherDbRunsAgainstThatDb) {
     kvstoreRelease(server.db[1]->keys);
     zfree(server.db[1]);
     server.dbnum = 1;
+}
+
+/* A DEL of a key whose fetch waits for a queue slot blocks behind the fetch
+ * and starts no delete. Both clients wake once the value is back in memory. */
+TEST_F(BlockClientTest, ADelOfAKeyWithADeferredFetchWaitsForTheFetch) {
+    server.clients_index = raxNew();
+    robj *a = addFlashKey("a");
+    client *get = makeClient("get a");
+    fillEngineQueue();
+    EXPECT_TRUE(extStorageBlockClientIfRequired(get));
+    EXPECT_EQ(numDeferred(), 1u);
+
+    client *del = makeClient("del a");
+    EXPECT_TRUE(extStorageBlockClientIfRequired(del));
+    EXPECT_TRUE(isBlocked(del));
+    EXPECT_EQ(infoField("ext_storage_num_items_deleting_from_storage:"), 0u);
+
+    waitForFetches(get);
+    EXPECT_FALSE(isBlocked(get));
+    EXPECT_FALSE(isBlocked(del));
+    EXPECT_EQ(getStorageState(a), STORAGE_STATE_ONLY_MEMORY);
+    EXPECT_EQ(numFetched(), 1u);
+    EXPECT_EQ(infoField("ext_storage_total_num_items_deleted_from_storage:"), 0u);
+    raxFree(server.clients_index);
+    server.clients_index = NULL;
+}
+
+/* The flash delete can complete while expiry is paused. The key stays linked
+ * until it may be removed, and a command on it waits for that. */
+TEST_F(BlockClientTest, ACommandWaitsUntilActiveExpiryRemovesTheKey) {
+    server.cmd_time_snapshot = mstime() - 2000;
+    robj *entry = addRawKeyWithExpire("a", server.cmd_time_snapshot + 1000);
+    spill(entry);
+    server.cmd_time_snapshot = mstime();
+    client *get = makeClient("get a");
+    ASSERT_EQ(extStorageStartActiveExpiry(get->db, entry), EXT_STORAGE_EXPIRE_STARTED);
+    EXPECT_EQ(getStorageState(entry), STORAGE_STATE_COPYING_TO_MEMORY);
+    ASSERT_TRUE(extStorageBlockClientIfRequired(get));
+    EXPECT_EQ(numFetching(), 0u);
+
+    startKeyDeletes();
+    server.postponed_clients = listCreate();
+    pauseActions(PAUSE_BY_CLIENT_COMMAND, LLONG_MAX, PAUSE_ACTIONS_CLIENT_WRITE_SET);
+    extStorageBeforeSleep();
+
+    EXPECT_EQ(infoField("ext_storage_total_num_items_deleted_from_storage:"), 1u);
+    EXPECT_TRUE(keyExists("a"));
+    EXPECT_TRUE(isBlocked(get));
+
+    unpauseActions(PAUSE_BY_CLIENT_COMMAND);
+    extStorageBeforeSleep();
+
+    EXPECT_FALSE(keyExists("a"));
+    EXPECT_EQ(dbFindExpires(get->db, (sds)objectGetVal(get->argv[1])), nullptr);
+    EXPECT_FALSE(isBlocked(get));
+
+    listRelease(server.postponed_clients);
+    server.postponed_clients = NULL;
+    endKeyDeletes();
+}
+
+TEST_F(BlockClientTest, GetAndSetWaitForOnePassiveExpiryDeleteWhenTheQueueIsFull) {
+    server.cmd_time_snapshot = mstime() - 2000;
+    robj *entry = addRawKeyWithExpire("a", server.cmd_time_snapshot + 1000);
+    spill(entry);
+    server.cmd_time_snapshot = mstime();
+    fillEngineQueue();
+    client *set = makeClient("set a replacement");
+    client *get = makeClient("get a");
+    startKeyDeletes();
+
+    EXPECT_TRUE(extStorageBlockClientIfRequired(set));
+    EXPECT_TRUE(extStorageBlockClientIfRequired(get));
+    EXPECT_TRUE(isBlocked(set));
+    EXPECT_TRUE(isBlocked(get));
+    EXPECT_EQ(getStorageState(entry), STORAGE_STATE_COPYING_TO_MEMORY);
+    EXPECT_EQ(infoField("ext_storage_num_keys_pending_deletion:"), 1u);
+    EXPECT_EQ(infoField("ext_storage_num_items_deleting_from_storage:"), 0u);
+    EXPECT_EQ(numDeferred(), 0u);
+
+    for (int i = 0; i < 32 && isBlocked(set); i++) extStorageBeforeSleep();
+    EXPECT_FALSE(isBlocked(set));
+    EXPECT_FALSE(isBlocked(get));
+    EXPECT_FALSE(keyExists("a"));
+    EXPECT_EQ(dbFindExpires(get->db, (sds)objectGetVal(get->argv[1])), nullptr);
+    EXPECT_EQ(infoField("ext_storage_total_num_items_deleted_from_storage:"), 1u);
+    EXPECT_EQ(infoField("ext_storage_num_keys_pending_deletion:"), 0u);
+    EXPECT_EQ(numFetched(), 0u);
+    endKeyDeletes();
+}
+
+TEST_F(BlockClientTest, ADetachedDeleteReservesTheNameUntilItsCompletionIsPolled) {
+    addFlashKey("a");
+    client *del = makeClient("del a");
+    ASSERT_FALSE(extStorageBlockClientIfRequired(del));
+    ASSERT_EQ(dbSyncDelete(del->db, del->argv[1]), 1);
+    EXPECT_FALSE(keyExists("a"));
+    EXPECT_EQ(infoField("ext_storage_num_keys_pending_deletion:"), 1u);
+
+    robj *replacement = addRawKey("a");
+    ASSERT_EQ(storageMockRunIo(1), 1); /* The delete completed and is waiting to be polled. */
+    int dbid;
+    EXPECT_EQ(extStorageSpillSelectCandidate(&dbid), nullptr);
+    EXPECT_EQ(extStorageSpillItem(0, replacement), STORAGE_WOULDBLOCK);
+
+    extStorageBeforeSleep();
+    EXPECT_EQ(infoField("ext_storage_num_keys_pending_deletion:"), 0u);
+    EXPECT_EQ(extStorageSpillSelectCandidate(&dbid), replacement);
+    spill(replacement);
+}
+
+TEST_F(BlockClientTest, ADrainCompletesADeferredDelete) {
+    addFlashKey("a");
+    fillEngineQueue();
+
+    client *del = makeClient("del a");
+    ASSERT_EQ(dbSyncDelete(del->db, del->argv[1]), 1);
+    ASSERT_EQ(infoField("ext_storage_num_keys_pending_deletion:"), 1u);
+
+    extStorageDrain();
+
+    EXPECT_EQ(infoField("ext_storage_total_num_items_deleted_from_storage:"), 1u);
+    EXPECT_EQ(extStorageSpillItem(0, addRawKey("a")), STORAGE_OK);
 }
 
 /* ---------------------------------------------------------------------------
@@ -3552,10 +3683,7 @@ class ExtStoragePauseTest : public SpillSelectTest, public ::testing::WithParamI
 
     /* Submits a fetch the way a blocked command does. */
     void startFetch(robj *entry) {
-        sds key = objectGetKey(entry);
-        robj *k = createStringObject(key, sdslen(key));
-        fetchItem(server.db[0], k);
-        decrRefCount(k);
+        submitFetchOrDefer(0, entry);
     }
 
     /* Checks the 200-byte value from addRawKey is back in memory. */

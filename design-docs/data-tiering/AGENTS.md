@@ -35,7 +35,7 @@ Tenet: one interface, every storage engine, same meaning.
 Tenet: a key in flight belongs to the storage engine until its completion is polled.
 
 1. Tiering IO threads never touch the keyspace. Serialize and deserialize run there, never on the main thread.
-2. An entry handed to a storage engine is borrowed until its completion is polled. The main thread does not touch it, not even to read it.
+2. An entry handed to a storage engine is borrowed until its completion is polled. The main thread does not touch it, not even to read it. The one exception is the entry header (`storage_state`, the expire time and the key name): the storage engine never writes it, so expiry may read it while the entry is borrowed.
 3. A key in a transit state accepts no write. Block or reject, or the completion overwrites newer data.
 4. A fetched value returns to the keyspace only on the main thread, and anything blocked for it is fully restored on completion.
 5. All in-flight IO finishes or is cancelled before a storage engine closes.
