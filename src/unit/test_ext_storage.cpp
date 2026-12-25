@@ -3225,6 +3225,7 @@ TEST_F(BlockClientTest, GetAndSetWaitForOnePassiveExpiryDeleteWhenTheQueueIsFull
     server.cmd_time_snapshot = mstime() - 2000;
     robj *entry = addRawKeyWithExpire("a", server.cmd_time_snapshot + 1000);
     spill(entry);
+    server.cmd_time_snapshot = mstime();
     fillEngineQueue();
     client *set = makeClient("set a replacement");
     client *get = makeClient("get a");

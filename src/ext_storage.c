@@ -1266,34 +1266,28 @@ bool extStorageBlockClientIfRequired(client *c) {
     robj **keys = numkeys <= MAX_NUM_KEYS_FOR_STACK_BUFFER ? stackbuf : zmalloc(sizeof(robj *) * numkeys);
     int n = 0;
     bool is_delete = isDeleteWithoutValue(c);
-    /* WATCH and MEMORY USAGE inspect metadata without triggering passive expiry. */
-    bool can_expire = !c->flag.multi && !mustObeyClient(c) && !server.execution_nesting &&
-                      !server.lazy_expire_disabled && !(c->cmd->flags & CMD_MODULE) &&
-                      c->cmd->group != COMMAND_GROUP_SCRIPTING &&
+    /* WATCH and MEMORY USAGE look at an expired key without expiring it. A
+     * queued, rerun, module, script, MOVE or COPY command fetches the key and
+     * expires it in the normal path. */
+    bool can_expire = !c->flag.multi && !server.execution_nesting && !server.lazy_expire_disabled &&
+                      !(c->cmd->flags & CMD_MODULE) && c->cmd->group != COMMAND_GROUP_SCRIPTING &&
                       c->cmd->proc != watchCommand && c->cmd->proc != memoryCommand &&
                       c->cmd->proc != moveCommand && c->cmd->proc != copyCommand;
-    mstime_t now = 0;
     for (int i = 0; i < numkeys; i++) {
         robj *key = c->argv[result.keys[i].pos];
         robj *item = dbFind(c->db, objectGetVal(key));
         if (item == NULL) continue;
         switch (getStorageState(item)) {
         case STORAGE_STATE_ONLY_MEMORY: continue;
-        case STORAGE_STATE_ONLY_FLASH: {
+        case STORAGE_STATE_ONLY_FLASH:
             /* DEL and UNLINK can unlink a flash-only entry directly. */
             if (is_delete) continue;
-            mstime_t expires_at = objectGetExpire(item);
-            if (can_expire && expires_at != EXPIRY_NONE) {
-                /* call() has yet to set this command's time snapshot. */
-                if (now == 0) now = mstime();
-                if (now > expires_at && getExpirationPolicyWithFlags(0) == POLICY_DELETE_EXPIRED &&
-                    startExpiryDelete(c->db, item, true)) {
-                    break;
-                }
+            if (can_expire && timestampIsExpired(objectGetExpire(item)) &&
+                getExpirationPolicyWithFlags(0) == POLICY_DELETE_EXPIRED && startExpiryDelete(c->db, item, true)) {
+                break;
             }
             submitFetchOrDefer(c->db->id, item);
             break;
-        }
         case STORAGE_STATE_COPYING_TO_FLASH:
         case STORAGE_STATE_COPYING_TO_MEMORY:
         case STORAGE_STATE_PENDING_DELETION:
