@@ -92,6 +92,20 @@ proc wait_for_flash {args} {
     }
 }
 
+proc keys_held {} {
+    return [getInfoProperty [r info ext_storage] ext_storage_num_keys_held]
+}
+
+proc wait_for_keys_held {n} {
+    wait_for_condition 50 100 {
+        [keys_held] == $n
+    } else {
+        puts [r info ext_storage]
+        puts [exec tail -n 20 < [srv 0 stdout]]
+        fail "keys held is [keys_held], expected $n"
+    }
+}
+
 # Pauses the storage engine and submits spills until the queue refuses one, so
 # the next fetch has no slot. The pause stays on until the caller lifts it.
 proc fill_storage_queue {} {
@@ -378,6 +392,386 @@ if {$tiering_built} {
             assert_equal 0 [r exists big]
         } {} {needs:debug}
 
+        test "EXEC fetches a queued key that spilled after it was queued ($engine)" {
+            r flushall
+            set val [string repeat x 1000]
+            r set big $val
+            set rd [valkey_deferring_client]
+            $rd multi
+            $rd read
+            $rd append big y
+            assert_equal QUEUED [$rd read]
+            assert_equal OK [r debug ext-storage spill big]
+            wait_for_flash big
+            $rd exec
+            assert_equal 1001 [$rd read]
+            assert_equal ${val}y [r get big]
+            $rd close
+            assert_equal 0 [keys_held]
+        } {} {needs:debug}
+
+        test "A command queued in MULTI does not fetch its key ($engine)" {
+            r flushall
+            set val [string repeat x 1000]
+            r set big $val
+            assert_equal OK [r debug ext-storage spill big]
+            wait_for_flash big
+            set rd [valkey_deferring_client]
+            $rd multi
+            $rd read
+            $rd get big
+            assert_equal QUEUED [$rd read]
+            assert_match {* storage_state:2 *} [r debug object big fast]
+            $rd exec
+            set got [$rd read]
+            $rd close
+            assert_equal [list $val] $got
+        } {} {needs:debug}
+
+        test "EXEC fetches keys from every database a queued SELECT uses ($engine)" {
+            r flushall
+            set va [string repeat a 1000]
+            set vb [string repeat b 1000]
+            r select 9
+            r set a $va
+            assert_equal OK [r debug ext-storage spill a]
+            wait_for_flash a
+            r select 10
+            r set b $vb
+            assert_equal OK [r debug ext-storage spill b]
+            wait_for_flash b
+            r select 9
+            set rd [valkey_deferring_client]
+            $rd multi
+            $rd read
+            foreach cmd {{get a} {select 10} {get b}} {
+                $rd {*}$cmd
+                assert_equal QUEUED [$rd read]
+            }
+            $rd exec
+            set got [$rd read]
+            $rd close
+            assert_equal [list $va OK $vb] $got
+        } {} {needs:debug singledb:skip}
+
+        test "EXEC fetches a key from the database a queued SWAPDB moves it to ($engine)" {
+            r flushall
+            set val [string repeat x 1000]
+            r select 10
+            r set k $val
+            assert_equal OK [r debug ext-storage spill k]
+            wait_for_flash k
+            r select 9
+            set rd [valkey_deferring_client]
+            $rd multi
+            $rd read
+            foreach cmd {{swapdb 9 10} {get k}} {
+                $rd {*}$cmd
+                assert_equal QUEUED [$rd read]
+            }
+            $rd exec
+            set got [$rd read]
+            $rd close
+            r swapdb 9 10
+            assert_equal [list OK $val] $got
+        } {} {needs:debug singledb:skip}
+
+        test "A client waiting on a fetch holds all its keys in memory ($engine)" {
+            r flushall
+            set val [string repeat x 1000]
+            r set mem $val
+            r set big $val
+            assert_equal OK [r debug ext-storage spill big]
+            wait_for_flash big
+            r debug ext-storage pause-foreground 1
+            set rd [valkey_deferring_client]
+            $rd mget mem big
+            wait_for_blocked_clients_count 1
+            assert_equal 2 [keys_held]
+            assert_error {*key 'mem' can't be spilled*} {r debug ext-storage spill mem}
+            r debug ext-storage pause-foreground 0
+            assert_equal [list $val $val] [$rd read]
+            assert_equal 0 [keys_held]
+            $rd close
+            assert_equal OK [r debug ext-storage spill mem]
+        } {} {needs:debug}
+
+        test "A key two clients hold stays held until both let go ($engine)" {
+            r flushall
+            set val [string repeat x 1000]
+            foreach k {mem b c} { r set $k $val }
+            assert_equal OK [r debug ext-storage spill b c]
+            wait_for_flash b c
+            r debug ext-storage pause-foreground 1
+            set rd1 [valkey_deferring_client]
+            set rd2 [valkey_deferring_client]
+            $rd1 mget mem b
+            $rd2 mget mem c
+            wait_for_blocked_clients_count 2
+            assert_equal 3 [keys_held]
+            $rd1 close
+            wait_for_keys_held 2
+            assert_error {*key 'mem' can't be spilled*} {r debug ext-storage spill mem}
+            r debug ext-storage pause-foreground 0
+            assert_equal [list $val $val] [$rd2 read]
+            $rd2 close
+            assert_equal 0 [keys_held]
+        } {} {needs:debug}
+
+        test "EXEC returns nil when a watched key changes while it waits ($engine)" {
+            r flushall
+            set val [string repeat x 1000]
+            r set big $val
+            r set w 1
+            assert_equal OK [r debug ext-storage spill big]
+            wait_for_flash big
+            r debug ext-storage pause-foreground 1
+            set rd [valkey_deferring_client]
+            $rd watch w
+            $rd read
+            $rd multi
+            $rd read
+            $rd get big
+            assert_equal QUEUED [$rd read]
+            $rd exec
+            wait_for_blocked_clients_count 1
+            r set w 2
+            r debug ext-storage pause-foreground 0
+            assert_equal {} [$rd read]
+            $rd close
+            assert_equal 0 [keys_held]
+        } {} {needs:debug}
+
+        test "A held key can be deleted while EXEC waits ($engine)" {
+            r flushall
+            set val [string repeat x 1000]
+            r set mem $val
+            r set big $val
+            assert_equal OK [r debug ext-storage spill big]
+            wait_for_flash big
+            r debug ext-storage pause-foreground 1
+            set rd [valkey_deferring_client]
+            $rd multi
+            $rd read
+            foreach cmd {{get mem} {get big}} {
+                $rd {*}$cmd
+                assert_equal QUEUED [$rd read]
+            }
+            $rd exec
+            wait_for_blocked_clients_count 1
+            assert_equal 1 [r del mem]
+            r debug ext-storage pause-foreground 0
+            assert_equal [list {} $val] [$rd read]
+            $rd close
+            assert_equal 0 [keys_held]
+        } {} {needs:debug}
+
+        test "EXEC on keys in memory runs at once and holds nothing ($engine)" {
+            r flushall
+            set val [string repeat x 1000]
+            r set mem $val
+            r debug ext-storage pause-foreground 1
+            set rd [valkey_deferring_client]
+            $rd multi
+            $rd read
+            $rd get mem
+            assert_equal QUEUED [$rd read]
+            $rd exec
+            set got [$rd read]
+            $rd close
+            r debug ext-storage pause-foreground 0
+            assert_equal [list $val] $got
+            assert_equal 0 [keys_held]
+        } {} {needs:debug}
+
+        test "DISCARD does not fetch the queued keys ($engine)" {
+            r flushall
+            r set big [string repeat x 1000]
+            assert_equal OK [r debug ext-storage spill big]
+            wait_for_flash big
+            set rd [valkey_deferring_client]
+            $rd multi
+            $rd read
+            $rd get big
+            assert_equal QUEUED [$rd read]
+            $rd discard
+            assert_equal OK [$rd read]
+            $rd close
+            assert_match {* storage_state:2 *} [r debug object big fast]
+            assert_equal 0 [keys_held]
+        } {} {needs:debug}
+
+        test "EVAL holds its declared keys alone and inside MULTI ($engine)" {
+            r flushall
+            set val [string repeat x 1000]
+            r set big $val
+            set script {return server.call('get', KEYS[1])}
+            foreach in_multi {0 1} {
+                assert_equal OK [r debug ext-storage spill big]
+                wait_for_flash big
+                r debug ext-storage pause-foreground 1
+                set rd [valkey_deferring_client]
+                if {$in_multi} {
+                    $rd multi
+                    $rd read
+                    $rd eval $script 1 big
+                    assert_equal QUEUED [$rd read]
+                    $rd exec
+                } else {
+                    $rd eval $script 1 big
+                }
+                wait_for_blocked_clients_count 1
+                assert_equal 1 [keys_held]
+                r debug ext-storage pause-foreground 0
+                set got [$rd read]
+                $rd close
+                if {$in_multi} { assert_equal [list $val] $got } else { assert_equal $val $got }
+                assert_equal 0 [keys_held]
+            }
+        } {} {needs:debug}
+
+        test "A client paused after its fetch keeps its hold until it runs or goes away ($engine)" {
+            r flushall
+            r set big [string repeat x 1000]
+            foreach close_client {0 1} {
+                assert_equal OK [r debug ext-storage spill big]
+                wait_for_flash big
+                r debug ext-storage pause-foreground 1
+                set rd [valkey_deferring_client]
+                $rd append big y
+                wait_for_blocked_clients_count 1
+                # The pause holds the write back once the fetch finishes.
+                r client pause 100000 WRITE
+                set rc [catch {
+                    r debug ext-storage pause-foreground 0
+                    wait_for_condition 50 100 {
+                        [string match {* storage_state:0 *} [r debug object big fast]]
+                    } else {
+                        puts [r info ext_storage]
+                        puts [exec tail -n 20 < [srv 0 stdout]]
+                        fail "big wasn't fetched"
+                    }
+                    assert_equal 1 [s blocked_clients]
+                    assert_equal 1 [keys_held]
+                    assert_error {*key 'big' can't be spilled*} {r debug ext-storage spill big}
+                    set len [r strlen big]
+                    if {$close_client} {
+                        $rd close
+                        wait_for_keys_held 0
+                    }
+                } err opts]
+                # Unpaused before any failure is raised, so later tests are not stalled.
+                r client unpause
+                if {$rc} { return -options $opts $err }
+                if {!$close_client} {
+                    assert_equal [expr {$len + 1}] [$rd read]
+                    $rd close
+                }
+                assert_equal 0 [keys_held]
+            }
+        } {} {needs:debug}
+
+        test "A command that names a key twice holds and releases it cleanly ($engine)" {
+            r flushall
+            set val [string repeat x 1000]
+            r set big $val
+            assert_equal OK [r debug ext-storage spill big]
+            wait_for_flash big
+            r debug ext-storage pause-foreground 1
+            set rd [valkey_deferring_client]
+            $rd mget big big
+            wait_for_blocked_clients_count 1
+            assert_equal 1 [keys_held]
+            r debug ext-storage pause-foreground 0
+            set got [$rd read]
+            $rd close
+            assert_equal [list $val $val] $got
+            assert_equal 0 [keys_held]
+            assert_equal OK [r debug ext-storage spill big]
+        } {} {needs:debug}
+
+        test "EXEC holds more keys than fit the stack buffer ($engine)" {
+            r flushall
+            set val [string repeat x 1000]
+            set keys {}
+            for {set i 0} {$i < 40} {incr i} {
+                r set k:$i $val
+                lappend keys k:$i
+            }
+            assert_equal OK [r debug ext-storage spill {*}$keys]
+            wait_for_flash {*}$keys
+            r debug ext-storage pause-foreground 1
+            set rd [valkey_deferring_client]
+            $rd multi
+            $rd read
+            foreach k $keys {
+                $rd get $k
+                assert_equal QUEUED [$rd read]
+            }
+            $rd exec
+            wait_for_blocked_clients_count 1
+            assert_equal 40 [keys_held]
+            r debug ext-storage pause-foreground 0
+            set got [$rd read]
+            $rd close
+            assert_equal 40 [llength $got]
+            assert_equal $val [lindex $got 39]
+            assert_equal 0 [keys_held]
+        } {} {needs:debug}
+
+        test "A client waiting for stream data after its fetch holds nothing ($engine)" {
+            r flushall
+            r xadd s 1-1 f [string repeat x 1000]
+            foreach block {0 100} {
+                assert_equal OK [r debug ext-storage spill s]
+                wait_for_flash s
+                set rd [valkey_deferring_client]
+                $rd xread block $block streams s $
+                wait_for_condition 50 100 {
+                    [string match {* storage_state:0 *} [r debug object s fast]]
+                } else {
+                    puts [r info ext_storage]
+                    puts [exec tail -n 20 < [srv 0 stdout]]
+                    fail "s wasn't fetched"
+                }
+                if {$block == 0} {
+                    wait_for_blocked_clients_count 1
+                    assert_equal 0 [keys_held]
+                    r xadd s * f v
+                    assert_equal 1 [llength [$rd read]]
+                } else {
+                    assert_equal {} [$rd read]
+                }
+                $rd close
+                assert_equal 0 [keys_held]
+            }
+        } {} {needs:debug}
+
+        test "EXEC rejected by ACL after its fetch releases its keys ($engine)" {
+            r flushall
+            r set big [string repeat x 1000]
+            assert_equal OK [r debug ext-storage spill big]
+            wait_for_flash big
+            r acl setuser holder on >pass +@all ~*
+            r debug ext-storage pause-foreground 1
+            set rd [valkey_deferring_client]
+            $rd auth holder pass
+            $rd read
+            $rd multi
+            $rd read
+            $rd get big
+            assert_equal QUEUED [$rd read]
+            $rd exec
+            wait_for_blocked_clients_count 1
+            r acl setuser holder -exec
+            r debug ext-storage pause-foreground 0
+            catch {$rd read} err
+            $rd close
+            r acl deluser holder
+            assert_match {*NOPERM*} $err
+            assert_equal 0 [keys_held]
+        } {} {needs:debug}
+
         # Active defrag needs the jemalloc the source distribution ships, as in memefficiency.tcl.
         if {[string match {*jemalloc*} [s mem_allocator]] && [r debug mallctl arenas.page] <= 8192} {
             test "Active defrag skips keys on flash ($engine)" {
@@ -649,6 +1043,22 @@ if {$tiering_built} {
             }
             r config set maxmemory 0
             assert_equal 0 [s evicted_keys]
+        } {} {needs:debug}
+
+        test "MGET of many keys on flash finishes while memory is over maxmemory ($engine)" {
+            set policy [lindex [r config get maxmemory-policy] 1]
+            mostly_on_flash
+            set keys {}
+            for {set i 0} {$i < 300} {incr i} { lappend keys flash:$i }
+            # Every fetched value pushes memory further over maxmemory, so the
+            # spill rounds look for keys to spill while MGET waits.
+            r config set maxmemory [expr {[s used_memory] - 20000}]
+            set got [r mget {*}$keys]
+            r config set maxmemory 0
+            r config set maxmemory-policy $policy
+            assert_equal 300 [llength $got]
+            assert_equal [string repeat x 1000] [lindex $got 299]
+            assert_equal 0 [keys_held]
         } {} {needs:debug}
 
         # TODO(#143): test that a sustained write load keeps spilling without
