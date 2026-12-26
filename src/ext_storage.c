@@ -789,7 +789,7 @@ sds extStorageEngineInfoString(sds info) {
  * ---------------------------------------------------------------------------*/
 
 static bool isKeyHeld(const robj *o) {
-    if (hashtableSize(ext_storage.held_keys) == 0) return false;
+    if (ext_storage.held_keys == NULL || hashtableSize(ext_storage.held_keys) == 0) return false;
     return hashtableFind(ext_storage.held_keys, objectGetKey(o), NULL);
 }
 
