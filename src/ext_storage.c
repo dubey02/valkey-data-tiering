@@ -80,6 +80,55 @@ typedef struct deferredFetch {
  * so the pointer stays valid. */
 static hashtableType deferredFetchSetType = {0};
 
+/* A key name that stays in memory, with the number of holds on it. Names are
+ * held across all databases. */
+typedef struct heldKey {
+    sds name;
+    unsigned long count;
+} heldKey;
+
+/* The key names a client holds until its command finishes. */
+typedef struct extLease {
+    client *owner;
+    int numkeys;
+    sds *keys;
+} extLease;
+
+static const void *heldKeyGetName(const void *entry) {
+    return ((const heldKey *)entry)->name;
+}
+
+static void heldKeyFree(void *entry) {
+    heldKey *hk = entry;
+    sdsfree(hk->name);
+    zfree(hk);
+}
+
+static hashtableType heldKeyType = {
+    .entryGetKey = heldKeyGetName,
+    .hashFunction = dictSdsHash,
+    .keyCompare = dictSdsKeyCompare,
+    .entryDestructor = heldKeyFree,
+};
+
+static const void *leaseGetOwner(const void *entry) {
+    return ((const extLease *)entry)->owner;
+}
+
+static void leaseFree(void *entry) {
+    extLease *lease = entry;
+    for (int i = 0; i < lease->numkeys; i++) sdsfree(lease->keys[i]);
+    zfree(lease->keys);
+    zfree(lease);
+}
+
+/* One lease per client, found by the client pointer. A lease is released
+ * before its client is freed. */
+static hashtableType leaseType = {
+    .entryGetKey = leaseGetOwner,
+    .entryDestructor = leaseFree,
+};
+
 /* Spill accounting
  *
  * Estimates how much memory the spills in flight will free:
@@ -113,6 +162,10 @@ typedef struct extStorageContext {
     list *deferred_fetches;
     /* The deferred entries, so a second client on one key adds no second fetch. */
     hashtable *deferred_fetch_index;
+    /* Key names that must not spill, with their hold counts. */
+    hashtable *held_keys;
+    /* One extLease per client that holds keys. */
+    hashtable *leases;
 } extStorageContext;
 
 static extStorageContext ext_storage = {0};
@@ -393,6 +446,8 @@ void extStorageInit(void) {
     ext_storage.stats = (extStorageStats){0};
     ext_storage.deferred_fetches = listCreate();
     ext_storage.deferred_fetch_index = hashtableCreate(&deferredFetchSetType);
+    ext_storage.held_keys = hashtableCreate(&heldKeyType);
+    ext_storage.leases = hashtableCreate(&leaseType);
     spillAccountReset();
 
     serverLog(LL_NOTICE, "Data tiering enabled. Storage engine \"%s\", capacity %llu bytes.", engine->name,
@@ -511,6 +566,10 @@ void extStorageDeinit(void) {
     ext_storage.deferred_fetches = NULL;
     hashtableRelease(ext_storage.deferred_fetch_index);
     ext_storage.deferred_fetch_index = NULL;
+    hashtableRelease(ext_storage.leases);
+    ext_storage.leases = NULL;
+    hashtableRelease(ext_storage.held_keys);
+    ext_storage.held_keys = NULL;
     storageStatus st;
     int drained = 0;
     mstime_t drain_start = 0;
@@ -613,6 +672,7 @@ sds extStorageInfoString(sds info) {
                         "ext_storage_total_num_fetches_deferred:%llu\r\n"
                         "ext_storage_deferred_fetch_oldest_ms:%lld\r\n"
                         "ext_storage_total_num_keep_awake_wakeups:%llu\r\n"
+                        "ext_storage_num_keys_held:%zu\r\n"
                         "ext_storage_foreground_paused:%d\r\n"
                         "ext_storage_background_paused:%d\r\n",
                         ext_storage.engine->name, VALKEY_STORAGE_API_VERSION,
@@ -632,6 +692,7 @@ sds extStorageInfoString(sds info) {
                         (unsigned long long)st->total_num_fetches_deferred,
                         (long long)oldestDeferredFetchMs(),
                         (unsigned long long)st->total_num_keep_awake_wakeups,
+                        hashtableSize(ext_storage.held_keys),
                         ext_storage.is_foreground_paused,
                         ext_storage.is_background_paused);
 }
@@ -723,6 +784,55 @@ sds extStorageEngineInfoString(sds info) {
     return ctx.info;
 }
 
+/* ---------------------------------------------------------------------------
+ * Holds
+ * ---------------------------------------------------------------------------*/
+
+static bool isKeyHeld(const robj *o) {
+    if (ext_storage.held_keys == NULL || hashtableSize(ext_storage.held_keys) == 0) return false;
+    return hashtableFind(ext_storage.held_keys, objectGetKey(o), NULL);
+}
+
+static void holdKey(sds name) {
+    heldKey *hk;
+    if (hashtableFind(ext_storage.held_keys, name, (void **)&hk)) {
+        hk->count++;
+        return;
+    }
+    hk = zmalloc(sizeof(*hk));
+    hk->name = sdsdup(name);
+    hk->count = 1;
+    serverAssert(hashtableAdd(ext_storage.held_keys, hk));
+}
+
+static void unholdKey(sds name) {
+    heldKey *hk;
+    serverAssert(hashtableFind(ext_storage.held_keys, name, (void **)&hk));
+    if (--hk->count == 0) serverAssert(hashtableDelete(ext_storage.held_keys, name));
+}
+
+/* Drops the keys the client holds, if any. */
+void extStorageReleaseHold(client *c) {
+    if (ext_storage.leases == NULL || hashtableSize(ext_storage.leases) == 0) return;
+    extLease *lease;
+    if (!hashtablePop(ext_storage.leases, c, (void **)&lease)) return;
+    for (int i = 0; i < lease->numkeys; i++) unholdKey(lease->keys[i]);
+    leaseFree(lease);
+}
+
+/* Holds every key name in 'keys' for the client. */
+static void acquireHold(client *c, robj **keys, int numkeys) {
+    extLease *lease = zmalloc(sizeof(*lease));
+    lease->owner = c;
+    lease->numkeys = numkeys;
+    lease->keys = zmalloc(sizeof(sds) * numkeys);
+    for (int i = 0; i < numkeys; i++) {
+        lease->keys[i] = sdsdup(objectGetVal(keys[i]));
+        holdKey(lease->keys[i]);
+    }
+    serverAssert(hashtableAdd(ext_storage.leases, lease));
+}
+
 storageState getStorageState(const robj *o) {
     return (storageState)o->storage_state;
 }
@@ -734,12 +844,14 @@ void setStorageState(robj *o, storageState state) {
 /* True when the value of 'o' may be moved to the storage engine. The value
  * must still be in memory and be the only reference to its allocation.
  * Embedded strings and INT encodings have no separate allocation to free.
+ * A held key stays in memory until its command runs.
  * Module values have no serializer yet (#81). A key with a TTL, or a hash with
  * field expirations, stays in DRAM because expiry deletes and changes values
  * without checking where they are.
  * TODO(#57): spill them once expiry handles keys on flash. */
 static bool isSpillCandidate(const robj *o) {
     if (!extStorageIsMemoryOnly(o) || o->hasembval || objectGetRefcount(o) != 1) return false;
+    if (isKeyHeld(o)) return false;
     if (objectGetEncoding(o) == OBJ_ENCODING_INT || objectGetType(o) == OBJ_MODULE) return false;
     if (objectGetExpire(o) != EXPIRY_NONE) return false;
     return !(objectGetType(o) == OBJ_HASH && hashTypeHasVolatileFields((robj *)o));
@@ -1036,36 +1148,133 @@ static bool shouldFetchItem(robj *item) {
     return state == STORAGE_STATE_ONLY_FLASH;
 }
 
-/* Most keys a command can have before the key array is allocated on the heap. */
+/* Most keys a command can have before the key arrays are allocated on the heap. */
 #define MAX_NUM_KEYS_FOR_STACK_BUFFER 16
 
-/* Returns true if the client was blocked and the command must not run now.
- * TODO(#45): keys fetched while a MULTI command is queued can be spilled again
- * before EXEC, which has no keys of its own to block on. */
-bool extStorageBlockClientIfRequired(client *c) {
-    if (!ext_storage.open) return false;
-    if (!doesCommandHaveKeys(c->cmd)) return false;
+/* The keys a command or a transaction uses, each with the database it is read
+ * from. */
+typedef struct commandKeys {
+    int n;
+    int cap;
+    robj **keys;
+    int *dbids;
+    robj *stack_keys[MAX_NUM_KEYS_FOR_STACK_BUFFER];
+    int stack_dbids[MAX_NUM_KEYS_FOR_STACK_BUFFER];
+} commandKeys;
 
-    /* If any of the keys are spilled for this command, then block the client for tiered storage. */
+static void commandKeysInit(commandKeys *ck) {
+    ck->n = 0;
+    ck->cap = MAX_NUM_KEYS_FOR_STACK_BUFFER;
+    ck->keys = ck->stack_keys;
+    ck->dbids = ck->stack_dbids;
+}
+
+static void commandKeysFree(commandKeys *ck) {
+    if (ck->keys == ck->stack_keys) return;
+    zfree(ck->keys);
+    zfree(ck->dbids);
+}
+
+static void commandKeysAdd(commandKeys *ck, robj *key, int dbid) {
+    if (ck->n == ck->cap) {
+        int cap = ck->cap * 2;
+        if (ck->keys == ck->stack_keys) {
+            ck->keys = zmalloc(sizeof(robj *) * cap);
+            ck->dbids = zmalloc(sizeof(int) * cap);
+            memcpy(ck->keys, ck->stack_keys, sizeof(robj *) * ck->n);
+            memcpy(ck->dbids, ck->stack_dbids, sizeof(int) * ck->n);
+        } else {
+            ck->keys = zrealloc(ck->keys, sizeof(robj *) * cap);
+            ck->dbids = zrealloc(ck->dbids, sizeof(int) * cap);
+        }
+        ck->cap = cap;
+    }
+    ck->keys[ck->n] = key;
+    ck->dbids[ck->n] = dbid;
+    ck->n++;
+}
+
+/* Adds the keys of one command, read from database 'dbid'. */
+static void collectCommandKeys(struct serverCommand *cmd, robj **argv, int argc, int dbid, commandKeys *ck) {
+    if (!doesCommandHaveKeys(cmd)) return;
     getKeysResult result;
     initGetKeysResult(&result);
-    int numkeys = getKeysFromCommand(c->cmd, c->argv, c->argc, &result);
+    int numkeys = getKeysFromCommand(cmd, argv, argc, &result);
+    for (int i = 0; i < numkeys; i++) commandKeysAdd(ck, argv[result.keys[i].pos], dbid);
+    getKeysFreeResult(&result);
+}
+
+/* Adds the keys of every queued command. A queued SELECT or SWAPDB changes the
+ * database the later commands read from. */
+static void collectExecKeys(client *c, commandKeys *ck) {
+    int curdb = c->db->id;
+    int *cur_to_orig_db = NULL;
+    for (int j = 0; j < c->mstate->count; j++) {
+        multiCmd *mc = &c->mstate->commands[j];
+        int id1, id2;
+        if (mc->cmd->proc == selectCommand) {
+            if (getParamsForSelect(mc->argc, mc->argv, c, &id1)) curdb = id1;
+            continue;
+        }
+        if (mc->cmd->proc == swapdbCommand) {
+            if (getParamsForSwapdb(mc->argc, mc->argv, c, &id1, &id2)) {
+                if (cur_to_orig_db == NULL) {
+                    cur_to_orig_db = zmalloc(sizeof(int) * server.dbnum);
+                    for (int i = 0; i < server.dbnum; i++) cur_to_orig_db[i] = i;
+                }
+                int tmp = cur_to_orig_db[id1];
+                cur_to_orig_db[id1] = cur_to_orig_db[id2];
+                cur_to_orig_db[id2] = tmp;
+            }
+            continue;
+        }
+        collectCommandKeys(mc->cmd, mc->argv, mc->argc, cur_to_orig_db ? cur_to_orig_db[curdb] : curdb, ck);
+    }
+    zfree(cur_to_orig_db);
+}
+
+/* Returns true if the client was blocked and the command must not run now.
+ * A command queued in MULTI is not checked. EXEC checks the keys of every
+ * queued command. A blocked client holds all its keys, so none of them spills
+ * before the command runs. Nothing can spill between this check and the
+ * command, so a client that does not block holds nothing.
+ * TODO(#46): keys a script uses without declaring them are not checked.
+ * TODO(#47): commands a module calls are not checked. */
+bool extStorageBlockClientIfRequired(client *c) {
+    if (!ext_storage.open) return false;
+    extStorageReleaseHold(c);
+    bool is_exec = c->cmd->proc == execCommand;
+    if (c->flag.multi && !is_exec) return false;
+
+    commandKeys ck;
+    commandKeysInit(&ck);
+    if (is_exec) {
+        /* EXEC without MULTI, or a transaction that will abort, runs nothing. */
+        if (!c->flag.multi || c->flag.dirty_cas || c->flag.dirty_exec) return false;
+        collectExecKeys(c, &ck);
+    } else {
+        collectCommandKeys(c->cmd, c->argv, c->argc, c->db->id, &ck);
+    }
 
     robj *stackbuf[MAX_NUM_KEYS_FOR_STACK_BUFFER];
-    robj **keys = numkeys <= MAX_NUM_KEYS_FOR_STACK_BUFFER ? stackbuf : zmalloc(sizeof(robj *) * numkeys);
-    int n = 0;
-    for (int i = 0; i < numkeys; i++) {
-        robj *key = c->argv[result.keys[i].pos];
-        robj *item = dbFind(c->db, objectGetVal(key));
-        if (shouldBlockClientOnKey(item)) keys[n++] = key;
+    robj **blocking = ck.n <= MAX_NUM_KEYS_FOR_STACK_BUFFER ? stackbuf : zmalloc(sizeof(robj *) * ck.n);
+    int num_blocking = 0;
+    for (int i = 0; i < ck.n; i++) {
+        serverDb *db = server.db[ck.dbids[i]];
+        if (db == NULL) continue; /* A database never selected has no keys. */
+        robj *item = dbFind(db, objectGetVal(ck.keys[i]));
+        if (shouldBlockClientOnKey(item)) blocking[num_blocking++] = ck.keys[i];
         /* fetchItem should go last because it can mutate the storage state. */
-        if (shouldFetchItem(item)) fetchItem(c->db, key);
+        if (shouldFetchItem(item)) fetchItem(db, ck.keys[i]);
     }
-    if (n > 0) blockClientInUseOnKeys(c, n, keys); /* All the keys that spilled. */
+    if (num_blocking > 0) {
+        acquireHold(c, ck.keys, ck.n);
+        blockClientInUseOnKeys(c, num_blocking, blocking);
+    }
 
-    if (keys != stackbuf) zfree(keys);
-    getKeysFreeResult(&result);
-    return n > 0;
+    if (blocking != stackbuf) zfree(blocking);
+    commandKeysFree(&ck);
+    return num_blocking > 0;
 }
 
 /* Keys spilled per call, to bound the time spent selecting. */

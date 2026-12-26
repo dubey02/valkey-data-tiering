@@ -43,6 +43,7 @@
 #include "stat_calc.h"
 #include "module.h"
 #include "connection.h"
+#include "ext_storage.h"
 #include "zmalloc.h"
 #include <strings.h>
 #include <sys/socket.h>
@@ -2474,6 +2475,9 @@ int freeClient(client *c) {
     if (c->lib_name) decrRefCount(c->lib_name);
     if (c->lib_ver) decrRefCount(c->lib_ver);
     freeClientMultiState(c);
+#ifdef USE_EXT_STORAGE
+    extStorageReleaseHold(c);
+#endif
     if (c->cob_trend) trendCalculator_free(c->cob_trend);
     sdsfree(c->peerid);
     sdsfree(c->sockname);
@@ -3798,6 +3802,9 @@ void resetClient(client *c) {
 
     freeClientArgv(c);
     freeClientOriginalArgv(c);
+#ifdef USE_EXT_STORAGE
+    extStorageReleaseHold(c);
+#endif
     c->redact_arg_bitmap = 0;
     c->cur_script = NULL;
     c->net_input_bytes_curr_cmd = 0;

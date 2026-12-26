@@ -80,6 +80,9 @@ static inline bool extStorageIsMemoryOnly(const robj *o) {
 /* Starts fetches for spilled keys and blocks the client. Returns true if blocked. */
 bool extStorageBlockClientIfRequired(client *c);
 
+/* Lets the keys a client holds spill again. */
+void extStorageReleaseHold(client *c);
+
 /* Spills cold keys to free mem_tofree. Returns false when writes must be rejected. */
 bool extStorageSpillOverMaxmemory(size_t mem_tofree);
 

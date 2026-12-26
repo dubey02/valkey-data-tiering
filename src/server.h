@@ -3696,6 +3696,8 @@ void prepareCommand(client *c);
 void prepareCommandQueue(client *c);
 void unprepareCommand(client *c);
 int processCommand(client *c);
+bool getParamsForSwapdb(int argc, robj **argv, client *permission_client, int *id1_p, int *id2_p);
+bool getParamsForSelect(int argc, robj **argv, client *permission_client, int *dbid_p);
 int processPendingCommandAndInputBuffer(client *c);
 int processCommandAndResetClient(client *c);
 void setupSignalHandlers(void);
