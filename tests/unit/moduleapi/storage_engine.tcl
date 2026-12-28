@@ -1,4 +1,6 @@
 set hellostorage [file normalize tests/modules/hellostorage.so]
+set blockedclient [file normalize tests/modules/blockedclient.so]
+set misc [file normalize tests/modules/misc.so]
 
 # INFO ext_storage is empty on a valkey server built without data tiering, and
 # then there is nothing to test.
@@ -76,6 +78,41 @@ foreach {engine module} $storage_engines {
             assert_equal 0 [r exists gone]
             r set kept new
             assert_equal new [r get kept]
+        } {} {needs:debug}
+
+        # Invariant under test: a command a module calls waits for a key on flash,
+        # on the main thread and on a module thread that holds the global lock.
+        test "$engine: a module command reaches a key on flash from both threads" {
+            r module load $blockedclient
+            with_cleanup {
+                set val [string repeat m 1000]
+                r set modkey $val
+                foreach cmd {do_rm_call do_bg_rm_call} {
+                    r debug ext-storage spill modkey
+                    wait_for_flash modkey
+                    assert_equal $val [r $cmd get modkey]
+                    assert_match {* storage_state:0 *} [r debug object modkey fast]
+                }
+            } {
+                r module unload blockedclient
+            }
+        } {} {needs:debug}
+
+        # Invariant under test: a dry run checks whether a command may run and
+        # reads no value, so it starts no fetch and does not wait.
+        test "$engine: a module dry run leaves its key on flash" {
+            r module load $misc
+            with_cleanup {
+                r set drykey [string repeat d 1000]
+                r debug ext-storage spill drykey
+                wait_for_flash drykey
+                set waits [getInfoProperty [r info ext_storage] ext_storage_total_num_sync_waits]
+                assert_error {*NULL reply returned*} {r test.rm_call_flags D get drykey}
+                assert_match {* storage_state:2 *} [r debug object drykey fast]
+                assert_equal $waits [getInfoProperty [r info ext_storage] ext_storage_total_num_sync_waits]
+            } {
+                r module unload misc
+            }
         } {} {needs:debug}
 
         test "$engine: PAUSE-FOREGROUND holds a finished spill until resumed" {

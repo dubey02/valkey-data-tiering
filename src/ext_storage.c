@@ -12,6 +12,7 @@
 #ifdef USE_EXT_STORAGE
 
 #include "ext_storage.h"
+#include "script.h"
 #include "rdb.h"
 #include "storage/storage_flashcache.h"
 #include "storage/storage_mock.h"
@@ -66,6 +67,10 @@ typedef struct extStorageStats {
     uint64_t total_num_fetches_deferred;
     /* Keep-awake timer runs. */
     uint64_t total_num_keep_awake_wakeups;
+    /* Script and module commands that waited for keys not in memory before they ran. */
+    uint64_t total_num_sync_waits;
+    /* Time those waits took, in microseconds. */
+    uint64_t total_sync_wait_us;
 } extStorageStats;
 
 /* A fetch waiting for a queue slot. */
@@ -553,6 +558,13 @@ static void extStorageResumeProcessing(void) {
     if (ext_storage.is_background_paused) extStoragePauseBackground(false);
 }
 
+/* A wait for requests in flight would never end under a DEBUG pause. */
+static void extStorageLiftDebugPause(const char *reason) {
+    if (!ext_storage.is_foreground_paused && !ext_storage.is_background_paused) return;
+    serverLog(LL_WARNING, "Lifting the DEBUG pause of storage engine \"%s\" to %s.", ext_storage.engine->name, reason);
+    extStorageResumeProcessing();
+}
+
 /* Closes the storage engine. Outstanding requests are polled and handled first.
  * Nothing new is submitted, so the drain ends when they finish. Any DEBUG
  * pause is lifted first. */
@@ -673,6 +685,8 @@ sds extStorageInfoString(sds info) {
                         "ext_storage_deferred_fetch_oldest_ms:%lld\r\n"
                         "ext_storage_total_num_keep_awake_wakeups:%llu\r\n"
                         "ext_storage_num_keys_held:%zu\r\n"
+                        "ext_storage_total_num_sync_waits:%llu\r\n"
+                        "ext_storage_total_sync_wait_us:%llu\r\n"
                         "ext_storage_foreground_paused:%d\r\n"
                         "ext_storage_background_paused:%d\r\n",
                         ext_storage.engine->name, VALKEY_STORAGE_API_VERSION,
@@ -693,6 +707,8 @@ sds extStorageInfoString(sds info) {
                         (long long)oldestDeferredFetchMs(),
                         (unsigned long long)st->total_num_keep_awake_wakeups,
                         hashtableSize(ext_storage.held_keys),
+                        (unsigned long long)st->total_num_sync_waits,
+                        (unsigned long long)st->total_sync_wait_us,
                         ext_storage.is_foreground_paused,
                         ext_storage.is_background_paused);
 }
@@ -1233,13 +1249,29 @@ static void collectExecKeys(client *c, commandKeys *ck) {
     zfree(cur_to_orig_db);
 }
 
+/* Starts a fetch for each key on flash. Returns how many keys are not in
+ * memory, and stores them in 'waiting' unless it is NULL. */
+static int fetchKeys(commandKeys *ck, robj **waiting) {
+    int n = 0;
+    for (int i = 0; i < ck->n; i++) {
+        serverDb *db = server.db[ck->dbids[i]];
+        if (db == NULL) continue; /* A database never selected has no keys. */
+        robj *item = dbFind(db, objectGetVal(ck->keys[i]));
+        if (!shouldBlockClientOnKey(item)) continue;
+        if (waiting) waiting[n] = ck->keys[i];
+        n++;
+        /* fetchItem should go last because it can mutate the storage state. */
+        if (shouldFetchItem(item)) fetchItem(db, ck->keys[i]);
+    }
+    return n;
+}
+
 /* Returns true if the client was blocked and the command must not run now.
  * A command queued in MULTI is not checked. EXEC checks the keys of every
  * queued command. A blocked client holds all its keys, so none of them spills
  * before the command runs. Nothing can spill between this check and the
  * command, so a client that does not block holds nothing.
- * TODO(#46): keys a script uses without declaring them are not checked.
- * TODO(#47): commands a module calls are not checked. */
+ * Commands a script or module runs are checked by extStorageWaitForKeys(). */
 bool extStorageBlockClientIfRequired(client *c) {
     if (!ext_storage.open) return false;
     extStorageReleaseHold(c);
@@ -1258,15 +1290,7 @@ bool extStorageBlockClientIfRequired(client *c) {
 
     robj *stackbuf[MAX_NUM_KEYS_FOR_STACK_BUFFER];
     robj **blocking = ck.n <= MAX_NUM_KEYS_FOR_STACK_BUFFER ? stackbuf : zmalloc(sizeof(robj *) * ck.n);
-    int num_blocking = 0;
-    for (int i = 0; i < ck.n; i++) {
-        serverDb *db = server.db[ck.dbids[i]];
-        if (db == NULL) continue; /* A database never selected has no keys. */
-        robj *item = dbFind(db, objectGetVal(ck.keys[i]));
-        if (shouldBlockClientOnKey(item)) blocking[num_blocking++] = ck.keys[i];
-        /* fetchItem should go last because it can mutate the storage state. */
-        if (shouldFetchItem(item)) fetchItem(db, ck.keys[i]);
-    }
+    int num_blocking = fetchKeys(&ck, blocking);
     if (num_blocking > 0) {
         acquireHold(c, ck.keys, ck.n);
         blockClientInUseOnKeys(c, num_blocking, blocking);
@@ -1275,6 +1299,79 @@ bool extStorageBlockClientIfRequired(client *c) {
     if (blocking != stackbuf) zfree(blocking);
     commandKeysFree(&ck);
     return num_blocking > 0;
+}
+
+/* A stuck sync wait logs a warning this often. */
+#define EXT_STORAGE_SYNC_WAIT_WARN_US 5000000
+/* A sync wait polls without sleeping for this long. */
+#define EXT_STORAGE_SYNC_WAIT_SPIN_US 1000
+/* After that, an empty poll sleeps, so a long wait yields the CPU. */
+#define EXT_STORAGE_SYNC_WAIT_SLEEP_US 10
+
+/* The error of a command that a killed script runs. The Lua scripting engine
+ * replaces it with its own kill error. */
+#define EXT_STORAGE_SCRIPT_KILLED_ERR "Script killed by user with SCRIPT KILL or FUNCTION KILL."
+
+/* True when a key of the command is not in memory. Starts no fetch. */
+static bool hasKeyNotInMemory(commandKeys *ck) {
+    for (int i = 0; i < ck->n; i++) {
+        serverDb *db = server.db[ck->dbids[i]];
+        if (db && shouldBlockClientOnKey(dbFind(db, objectGetVal(ck->keys[i])))) return true;
+    }
+    return false;
+}
+
+/* TODO(#47): a key a module opens directly is not fetched, and a spill that
+ * finishes during the wait frees a value the module still has open. A module
+ * command waiting here does not yield as VM_Yield does. */
+int extStorageWaitForKeys(client *c, bool in_script, const char **err) {
+    if (!ext_storage.open) return 0;
+    /* A killed script's error can be caught with pcall, so its later commands are refused too. */
+    if (in_script && scriptIsKilled()) {
+        *err = EXT_STORAGE_SCRIPT_KILLED_ERR;
+        return ECANCELED;
+    }
+    if (!doesCommandHaveKeys(c->cmd)) return 0;
+    commandKeys ck;
+    commandKeysInit(&ck);
+    collectCommandKeys(c->cmd, c->argv, c->argc, c->db->id, &ck);
+    int ret = 0;
+    if (server.in_fork_child != CHILD_TYPE_NONE) {
+        /* The storage engine threads don't exist in a forked child, so a fetch would never finish. */
+        if (hasKeyNotInMemory(&ck)) {
+            *err = "A value held by the storage engine can't be read in a forked process.";
+            ret = ESPIPE;
+        }
+    } else if (fetchKeys(&ck, NULL) > 0) {
+        /* A DEBUG pause would never end the wait. A script that can turn busy
+         * keeps the pause until it is busy, so other clients see BUSY first. */
+        bool can_turn_busy = in_script && server.busy_reply_threshold > 0;
+        monotime start = getMonotonicUs();
+        uint64_t next_warn_us = EXT_STORAGE_SYNC_WAIT_WARN_US;
+        do {
+            if (!can_turn_busy || scriptIsTimedout()) extStorageLiftDebugPause("finish a sync wait");
+            uint64_t waited_us = getMonotonicUs() - start;
+            if (extStoragePollCompletions() == 0) {
+                /* A busy script answers other clients here and can be killed. */
+                if (in_script && scriptInterruptRunning() == SCRIPT_KILL) {
+                    *err = EXT_STORAGE_SCRIPT_KILLED_ERR;
+                    ret = ECANCELED;
+                    break;
+                }
+                if (waited_us >= EXT_STORAGE_SYNC_WAIT_SPIN_US) usleep(EXT_STORAGE_SYNC_WAIT_SLEEP_US);
+            }
+            retryDeferredFetches();
+            if (waited_us >= next_warn_us) {
+                serverLog(LL_WARNING, "A script or module command has waited %llu seconds for storage engine \"%s\".",
+                          (unsigned long long)(waited_us / 1000000), ext_storage.engine->name);
+                next_warn_us += EXT_STORAGE_SYNC_WAIT_WARN_US;
+            }
+        } while (fetchKeys(&ck, NULL) > 0);
+        ext_storage.stats.total_num_sync_waits++;
+        ext_storage.stats.total_sync_wait_us += getMonotonicUs() - start;
+    }
+    commandKeysFree(&ck);
+    return ret;
 }
 
 /* Keys spilled per call, to bound the time spent selecting. */
@@ -1316,11 +1413,7 @@ bool extStorageSpillOverMaxmemory(size_t mem_tofree) {
  * endless, so it is lifted first. */
 void extStorageSpillDrain(void) {
     if (!ext_storage.open) return;
-    if (ext_storage.is_foreground_paused || ext_storage.is_background_paused) {
-        serverLog(LL_WARNING, "Lifting the DEBUG pause of storage engine \"%s\" to drain spills in flight.",
-                  ext_storage.engine->name);
-        extStorageResumeProcessing();
-    }
+    extStorageLiftDebugPause("drain spills in flight");
     while (ext_storage.stats.num_items_spilling > 0) extStoragePollCompletions();
 }
 

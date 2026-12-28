@@ -178,6 +178,7 @@ static void _serverPanic(const char *file, int line, const char *msg, ...) {
 
 static int server_math_random(lua_State *L);
 static int server_math_randomseed(lua_State *L);
+static void luaMaskCountHook(lua_State *lua, lua_Debug *ar);
 
 static void luaReplyToServerReply(ValkeyModuleCtx *ctx, int resp_version, lua_State *lua);
 
@@ -945,6 +946,9 @@ static void errorCallback(void *ctx, const char *msg, size_t len) {
     }
 
     if (errno != 0) {
+        /* The script was killed inside the call. The hook raises the kill error
+         * again at the next instruction, after a pcall caught this one. */
+        if (errno == ECANCELED) lua_sethook(lua, luaMaskCountHook, LUA_MASKLINE | LUA_MASKCOUNT, 1);
         ValkeyModule_Log(call_ctx->module_ctx, "debug", "command returned an error: %s errno=%d", msg, errno);
         luaProcessReplyError(msg, lua);
     } else {

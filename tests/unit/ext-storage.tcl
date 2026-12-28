@@ -92,6 +92,70 @@ proc wait_for_flash {args} {
     }
 }
 
+proc sync_waits {} {
+    return [getInfoProperty [r info ext_storage] ext_storage_total_num_sync_waits]
+}
+
+proc sync_wait_us {} {
+    return [getInfoProperty [r info ext_storage] ext_storage_total_sync_wait_us]
+}
+
+proc flash_items {} {
+    return [getInfoProperty [r info storage_engine] storage_engine_total_num_items]
+}
+
+# Waits until the storage engine holds at most $n records. FLUSHALL leaves
+# records behind (#51), so callers pass the count taken before their spills.
+proc wait_for_flash_items_at_most {n} {
+    wait_for_condition 100 50 {
+        [flash_items] <= $n
+    } else {
+        puts [r info storage_engine]
+        puts [exec tail -n 20 < [srv 0 stdout]]
+        fail "[flash_items] records are on flash, expected at most $n"
+    }
+}
+
+# Waits up to $ms for a reply on a deferring client. Returns 1 when one arrived.
+proc wait_for_reply {rd ms} {
+    set fd [$rd channel]
+    set ::wait_for_reply_state waiting
+    fileevent $fd readable {set ::wait_for_reply_state ready}
+    set timer [after $ms {set ::wait_for_reply_state timeout}]
+    vwait ::wait_for_reply_state
+    after cancel $timer
+    fileevent $fd readable {}
+    return [expr {$::wait_for_reply_state eq "ready"}]
+}
+
+# Reads one reply from a deferring client. Fails with the valkey server log
+# when none arrives within 10 seconds, so the test of a wait that never ends
+# fails instead of blocking on the read. The stuck script is ended first, so
+# the tests that follow don't fail on BUSY. A valkey server that answers
+# nothing is stopped.
+proc read_bounded {rd} {
+    if {![wait_for_reply $rd 10000]} {
+        puts [exec tail -n 20 < [srv 0 stdout]]
+        set killer [valkey [srv 0 host] [srv 0 port] 1 $::tls]
+        $killer script kill
+        if {![wait_for_reply $killer 1000]} { catch {exec kill -9 [srv 0 pid]} }
+        $killer close
+        $rd close
+        fail "no reply within 10 seconds"
+    }
+    return [$rd read]
+}
+
+# Runs EVAL from its own client and returns its reply, read with a deadline.
+proc eval_bounded {args} {
+    set rd [valkey_deferring_client]
+    $rd eval {*}$args
+    catch {read_bounded $rd} result opts
+    catch {$rd close}
+    dict incr opts -level
+    return -options $opts $result
+}
+
 proc keys_held {} {
     return [getInfoProperty [r info ext_storage] ext_storage_num_keys_held]
 }
@@ -772,6 +836,292 @@ if {$tiering_built} {
             assert_equal 0 [keys_held]
         } {} {needs:debug}
 
+        # Invariant: a script command on an undeclared key on flash runs on its fetched
+        # value, and a DEL or SET leaves no record behind.
+        test "A script reads, changes, deletes and overwrites undeclared keys on flash ($engine)" {
+            r flushall
+            set base [flash_items]
+            set val [string repeat x 1000]
+            r set big $val
+            r hset h f $val
+            r set a $val
+            r set b $val
+            assert_equal OK [r debug ext-storage spill big h a b]
+            wait_for_flash big h a b
+            set before [sync_waits]
+            set script {
+                local got = server.call('get', 'big')
+                local len = server.call('append', 'big', 'y')
+                local field = server.call('hget', 'h', 'f')
+                local deleted = server.call('del', 'a')
+                server.call('set', 'b', 'new')
+                return {got, len, field, deleted}
+            }
+            assert_equal [list $val 1001 $val 1] [r eval $script 0]
+            assert_equal ${val}y [r get big]
+            assert_equal 0 [r exists a]
+            assert_equal new [r get b]
+            # One wait per command on a key not in memory. The APPEND finds big in memory.
+            assert_equal [expr {$before + 4}] [sync_waits]
+            wait_for_flash_items_at_most $base
+        } {} {needs:debug}
+
+        # Invariant: a script waits for a fetch another client started, and both get the
+        # value. A script that can turn busy keeps a DEBUG pause until it is busy. With
+        # no busy threshold the pause is lifted at once.
+        test "A script waits for an undeclared key whose fetch is in flight ($engine)" {
+            set val [string repeat x 1000]
+            foreach threshold {0 50} {
+                r flushall
+                r set big $val
+                assert_equal OK [r debug ext-storage spill big]
+                wait_for_flash big
+                r debug ext-storage pause-foreground 1
+                set rd [valkey_deferring_client]
+                $rd get big
+                wait_for_blocked_clients_count 1
+                set waited [sync_wait_us]
+                with_config busy-reply-threshold $threshold {
+                    assert_equal 1001 [eval_bounded {return server.call('append', 'big', 'y')} 0]
+                }
+                assert_equal ${val}y [$rd read]
+                $rd close
+                assert_equal 0 [getInfoProperty [r info ext_storage] ext_storage_foreground_paused]
+                # The wait lasts at least about the busy threshold.
+                assert {[sync_wait_us] - $waited >= $threshold * 900}
+            }
+            verify_log_message 0 "*Lifting the DEBUG pause*to finish a sync wait*" 0
+        } {} {needs:debug}
+
+        # Invariant: a script waits for a spill in flight to finish, then fetches the key
+        # back, rather than using the copy still in memory. A DEL does the same, so no
+        # record is left behind.
+        test "A script waits for undeclared keys that are spilling ($engine)" {
+            r flushall
+            set base [flash_items]
+            set val [string repeat x 1000]
+            r set big $val
+            r set gone $val
+            r debug ext-storage pause-background 1
+            assert_equal OK [r debug ext-storage spill big gone]
+            assert_match {* storage_state:1 *} [r debug object gone fast]
+            set fetched [getInfoProperty [r info ext_storage] ext_storage_total_num_items_fetched_from_storage]
+            with_config busy-reply-threshold 50 {
+                assert_equal [list 1 $val] \
+                    [eval_bounded {return {server.call('del', 'gone'), server.call('get', 'big')}} 0]
+            }
+            assert_equal [expr {$fetched + 2}] \
+                [getInfoProperty [r info ext_storage] ext_storage_total_num_items_fetched_from_storage]
+            assert_equal 0 [r exists gone]
+            assert_equal 0 [getInfoProperty [r info ext_storage] ext_storage_background_paused]
+            assert_equal 0 [getInfoProperty [r info ext_storage] ext_storage_num_items_spilling_to_storage]
+            wait_for_flash_items_at_most $base
+        } {} {needs:debug}
+
+        # Invariant: a script whose fetch finds the queue full waits until it is submitted.
+        test "A script waits for an undeclared key whose fetch is deferred ($engine)" {
+            r flushall
+            set val [string repeat x 1000]
+            r set big $val
+            assert_equal OK [r debug ext-storage spill big]
+            wait_for_flash big
+            fill_storage_queue
+            set deferred [getInfoProperty [r info ext_storage] ext_storage_total_num_fetches_deferred]
+            with_config busy-reply-threshold 50 {
+                assert_equal $val [eval_bounded {return server.call('get', 'big')} 0]
+            }
+            assert {[getInfoProperty [r info ext_storage] ext_storage_total_num_fetches_deferred] > $deferred}
+            assert_equal 0 [getInfoProperty [r info ext_storage] ext_storage_num_fetches_deferred]
+        } {} {needs:debug}
+
+        # Invariant: a sync wait handles every completion it polls, including other keys',
+        # so nothing is parked for later. The mock completes in submission order, so a's
+        # fetch is done once b's is.
+        if {$engine eq "mock"} {
+            test "A script's wait handles the completions of other keys ($engine)" {
+                r flushall
+                set val [string repeat x 1000]
+                r set a $val
+                r set b $val
+                assert_equal OK [r debug ext-storage spill a b]
+                wait_for_flash a b
+                r debug ext-storage pause-foreground 1
+                set rd [valkey_deferring_client]
+                $rd get a
+                wait_for_blocked_clients_count 1
+                set script {
+                    local got = server.call('get', 'b')
+                    return {got, server.call('info', 'ext_storage')}
+                }
+                set res [with_config busy-reply-threshold 50 {eval_bounded $script 0}]
+                set got [$rd read]
+                $rd close
+                assert_equal $val [lindex $res 0]
+                assert_equal 0 [getInfoProperty [lindex $res 1] ext_storage_num_items_fetching_from_storage]
+                assert_equal $val $got
+            } {} {needs:debug}
+        }
+
+        # Invariant: a script stalled on the storage engine turns busy like any slow
+        # script, so other clients get BUSY instead of hanging.
+        test "A script stalled on the storage engine answers BUSY to other clients ($engine)" {
+            r flushall
+            set val [string repeat x 1000]
+            r set big $val
+            assert_equal OK [r debug ext-storage spill big]
+            wait_for_flash big
+            with_config busy-reply-threshold 500 {
+                r debug ext-storage pause-background 1
+                set rd [valkey_deferring_client]
+                $rd eval {return server.call('get', 'big')} 0
+                # PONG means the script has not started yet.
+                wait_for_condition 100 10 {
+                    [catch {r ping} err] && [string match {*BUSY*} $err]
+                } else {
+                    fail "no BUSY reply while the script waited"
+                }
+                set got [$rd read]
+                $rd close
+            }
+            assert_equal $val $got
+            assert_equal 0 [getInfoProperty [r info ext_storage] ext_storage_background_paused]
+        } {} {needs:debug}
+
+        # Invariant: a kill ends a script stalled on the storage engine. A script whose
+        # first write is still waiting has written nothing, so it can be killed too. A
+        # killed script that catches the error with pcall still ends with the kill
+        # error, and one that catches it twice runs no later command.
+        test "SCRIPT KILL and FUNCTION KILL end a script stalled on the storage engine ($engine)" {
+            set val [string repeat x 1000]
+            r function load replace {#!lua name=dtlib
+                server.register_function('dtappend', function(keys, args)
+                    return server.call('append', args[1], 'y') end)
+            }
+            set cases {
+                script {pcall(server.call, 'get', 'big') return 'continued'}
+                script {pcall(function() pcall(server.call, 'get', 'big') end) server.call('set', 'after', '1') return 'done'}
+                script {return server.call('append', 'big', 'y')}
+                function {}
+            }
+            with_cleanup {
+                foreach {how script} $cases {
+                    r flushall
+                    r set big $val
+                    assert_equal OK [r debug ext-storage spill big]
+                    wait_for_flash big
+                    r config resetstat
+                    with_config busy-reply-threshold 500 {
+                        r debug ext-storage pause-background 1
+                        set rd [valkey_deferring_client]
+                        if {$how eq "function"} {
+                            $rd fcall dtappend 0 big
+                        } else {
+                            $rd eval $script 0
+                        }
+                        # NOTBUSY means the script has not started yet.
+                        wait_for_condition 100 10 {
+                            ![catch {r $how kill}]
+                        } else {
+                            fail "$how kill never reached the script"
+                        }
+                        catch {$rd read} err
+                        $rd close
+                    }
+                    r debug ext-storage pause-background 0
+                    assert_match "*Script killed by user with [string toupper $how] KILL*" $err
+                    assert_equal 0 [r exists after]
+                    assert_equal $val [r get big]
+                    # The kill is not counted as a rejected GET.
+                    assert_match {*rejected_calls=0,*} [cmdrstat get r]
+                }
+            } {
+                catch {r debug ext-storage pause-background 0}
+                catch {r function delete dtlib}
+            }
+        } {} {needs:debug}
+
+        # Invariant: the wait comes after the ACL check and before the script-mode
+        # checks. A command refused by ACL fetches nothing. A write refused in a
+        # read-only script is fetched first and then refused.
+        test "A script command refused by ACL leaves its key on flash ($engine)" {
+            r flushall
+            set val [string repeat x 1000]
+            r set big $val
+            assert_equal OK [r debug ext-storage spill big]
+            wait_for_flash big
+            r acl setuser noget on >pass +@all -get ~*
+            set rd [valkey_client]
+            $rd auth noget pass
+            catch {$rd eval {return server.call('get', 'big')} 0} err
+            $rd close
+            r acl deluser noget
+            assert_match {*ACL failure in script*no permissions to run the 'get' command*} $err
+            assert_match {* storage_state:2 *} [r debug object big fast]
+            assert_error {*Write commands are not allowed from read-only scripts*} {
+                r eval_ro {return server.call('append', 'big', 'y')} 0
+            }
+            assert_match {* storage_state:0 *} [r debug object big fast]
+            assert_equal $val [r get big]
+        } {} {needs:debug}
+
+        # Invariant: a forked debug session has no storage engine threads, so a command
+        # on an undeclared key on flash gets an error there instead of waiting forever.
+        test "A forked debug session gets an error for an undeclared key on flash ($engine)" {
+            r flushall
+            r set big [string repeat x 1000]
+            assert_equal OK [r debug ext-storage spill big]
+            wait_for_flash big
+            set rd [valkey_deferring_client]
+            $rd script debug yes
+            assert_equal OK [$rd read]
+            $rd eval {return server.pcall('get', 'big')} 0
+            read_bounded $rd
+            $rd c
+            assert_match {*endsession*} [read_bounded $rd]
+            # The reply of the script itself follows the session.
+            catch {read_bounded $rd} err
+            catch {$rd close}
+            assert_match {*can't be read in a forked process*} $err
+        } {} {needs:debug}
+
+        # Invariant: a script reaches an undeclared key on flash in the database it
+        # selected, and when it runs inside MULTI.
+        test "A script fetches undeclared keys after SELECT and inside MULTI ($engine)" {
+            r flushall
+            set val [string repeat x 1000]
+            r set big $val
+            r select 10
+            r set big10 $val
+            assert_equal OK [r debug ext-storage spill big10]
+            r select 9
+            assert_equal OK [r debug ext-storage spill big]
+            wait_for_flash big
+            assert_equal $val [r eval {server.call('select', 10) return server.call('get', 'big10')} 0]
+            r select 10
+            set state [r debug object big10 fast]
+            r select 9
+            assert_match {* storage_state:0 *} $state
+            r multi
+            r eval {return server.call('append', 'big', 'y')} 0
+            assert_equal [list 1001] [r exec]
+        } {} {needs:debug}
+
+        # Invariant: a script waits only for keys not in memory. Declared keys are fetched by
+        # the gate before it runs.
+        test "A script does not wait for declared keys or keys in memory ($engine)" {
+            r flushall
+            set val [string repeat x 1000]
+            r set big $val
+            r set mem $val
+            assert_equal OK [r debug ext-storage spill big]
+            wait_for_flash big
+            set before [sync_waits]
+            assert_equal $val [r eval {return server.call('get', KEYS[1])} 1 big]
+            assert_equal $val [r eval {return server.call('get', 'mem')} 0]
+            assert_equal {} [r eval {return server.call('get', 'missing')} 0]
+            assert_equal $before [sync_waits]
+        } {} {needs:debug}
+
         # Active defrag needs the jemalloc the source distribution ships, as in memefficiency.tcl.
         if {[string match {*jemalloc*} [s mem_allocator]] && [r debug mallctl arenas.page] <= 8192} {
             test "Active defrag skips keys on flash ($engine)" {
@@ -1059,6 +1409,34 @@ if {$tiering_built} {
             assert_equal 300 [llength $got]
             assert_equal [string repeat x 1000] [lindex $got 299]
             assert_equal 0 [keys_held]
+        } {} {needs:debug}
+
+        # Invariant: no spill starts while a script runs, so a key it fetched stays in memory
+        # until it returns, even far over maxmemory.
+        test "A script reading many keys on flash over maxmemory spills nothing until it returns ($engine)" {
+            set policy [lindex [r config get maxmemory-policy] 1]
+            mostly_on_flash
+            r config set maxmemory [expr {[s used_memory] - 20000}]
+            set script {
+                local first = server.call('info', 'ext_storage')
+                local len = 0
+                for i = 0, 299 do
+                    len = len + string.len(server.call('get', 'flash:' .. i))
+                end
+                return {first, server.call('info', 'ext_storage'), len}
+            }
+            set res [r eval $script 0]
+            r config set maxmemory 0
+            r config set maxmemory-policy $policy
+            # Spills started = spilled + still spilling. A spill already in flight may finish
+            # during the script, which moves one count to the other.
+            set started {}
+            foreach info [lrange $res 0 1] {
+                lappend started [expr {[getInfoProperty $info ext_storage_total_num_items_spilled_to_storage] +
+                                       [getInfoProperty $info ext_storage_num_items_spilling_to_storage]}]
+            }
+            assert_equal [lindex $started 0] [lindex $started 1]
+            assert_equal 300000 [lindex $res 2]
         } {} {needs:debug}
 
         # TODO(#143): test that a sustained write load keeps spilling without

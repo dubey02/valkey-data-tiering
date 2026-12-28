@@ -83,6 +83,13 @@ bool extStorageBlockClientIfRequired(client *c);
 /* Lets the keys a client holds spill again. */
 void extStorageReleaseHold(client *c);
 
+/* Fetches the keys of a command a script or module runs and waits for them on
+ * the calling thread, with no timeout. 'in_script' is true when a script runs
+ * the command. Returns 0 when the command may run. Otherwise sets 'err' and
+ * returns ECANCELED for a killed script, or ESPIPE in a forked child, which can't
+ * fetch. */
+int extStorageWaitForKeys(client *c, bool in_script, const char **err);
+
 /* Spills cold keys to free mem_tofree. Returns false when writes must be rejected. */
 bool extStorageSpillOverMaxmemory(size_t mem_tofree);
 
