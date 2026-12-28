@@ -73,6 +73,7 @@
 #include "cluster_migrateslots.h"
 #include "bgiteration.h"
 #include "forkless.h"
+#include "ext_storage.h"
 #include <dlfcn.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -6632,6 +6633,10 @@ fmterr:
  * * EACCES: Command cannot be executed, according to ACL rules
  * * ENOSPC: Write or deny-oom command is not allowed
  * * ESPIPE: Command not allowed on script mode
+ * * ECANCELED: With data tiering built in, only a scripting engine gets this.
+ *              The function was killed and the command did not run. The
+ *              scripting engine must end the function as it does on
+ *              VMSE_STATE_KILLED.
  *
  * Example code fragment:
  *
@@ -6912,6 +6917,17 @@ static void moduleCallCommandHelper(ValkeyModuleCtx *ctx, client *c, robj **argv
         }
     }
 
+#ifdef USE_EXT_STORAGE
+    /* Waits for values on the storage engine before the checks below mark the
+     * script as having written. A dry run reads no value. */
+    const char *wait_err = NULL;
+    if (!(flags & VALKEYMODULE_CALL_ARGV_DRY_RUN) &&
+        (errno = extStorageWaitForKeys(c, is_running_script, &wait_err)) != 0) {
+        if (error_as_call_replies) reply_error_msg = sdsnew(wait_err);
+        goto cleanup;
+    }
+#endif
+
     /* Script mode tests */
     if (flags & VALKEYMODULE_CALL_ARGV_SCRIPT_MODE) {
         /* A write command, on an RO command or an RO script is rejected ASAP.
@@ -7075,7 +7091,8 @@ static void moduleCallCommandHelper(ValkeyModuleCtx *ctx, client *c, robj **argv
     }
 
 cleanup:
-    if ((flags & VALKEYMODULE_CALL_ARGV_SCRIPT_MODE) && errno) {
+    /* A kill is not a rejected command. The scripting engine reports it once. */
+    if ((flags & VALKEYMODULE_CALL_ARGV_SCRIPT_MODE) && errno && errno != ECANCELED) {
         afterErrorReply(c, reply_error_msg, sdslen(reply_error_msg), 0);
         incrCommandStatsOnError(c->cmd, ERROR_COMMAND_REJECTED);
     }
@@ -7147,6 +7164,10 @@ cleanup:
  * * EACCES: Command cannot be executed, according to ACL rules
  * * ENOSPC: Write or deny-oom command is not allowed
  * * ESPIPE: Command not allowed on script mode
+ * * ECANCELED: With data tiering built in, only a scripting engine gets this.
+ *              The function was killed and the command did not run. The
+ *              scripting engine must end the function as it does on
+ *              VMSE_STATE_KILLED.
  */
 // NON-PUBLIC API: remove this line when making this API public.
 int VM_CallArgv(ValkeyModuleCtx *ctx,

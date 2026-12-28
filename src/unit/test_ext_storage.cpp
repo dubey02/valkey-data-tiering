@@ -2714,6 +2714,15 @@ class BlockClientTest : public FetchCompletionTest {
     void waitForFetches(client *c) {
         for (int i = 0; i < 32 && isBlocked(c); i++) extStorageBeforeSleep();
     }
+
+    /* Runs the sync wait, which has no timeout. The alarm ends the test process
+     * if the wait never returns, so the test fails instead of hanging. */
+    int waitForKeys(client *c, bool in_script, const char **err) {
+        alarm(10);
+        int ret = extStorageWaitForKeys(c, in_script, err);
+        alarm(0);
+        return ret;
+    }
 };
 
 TEST_F(BlockClientTest, NoKeysOnFlashDoesNotBlock) {
@@ -2723,6 +2732,63 @@ TEST_F(BlockClientTest, NoKeysOnFlashDoesNotBlock) {
 
     EXPECT_FALSE(extStorageBlockClientIfRequired(c));
     EXPECT_FALSE(c->flag.blocked);
+}
+
+/* A command a module runs waits for all its keys in one wait. Twenty keys take
+ * the heap path of the key list. */
+TEST_F(BlockClientTest, SyncWaitCoversEveryKeyOfTheCommandAndCountsOnce) {
+    sds cmdline = sdsnew("mget");
+    robj *entries[20];
+    for (int i = 0; i < 20; i++) {
+        char key[8];
+        snprintf(key, sizeof(key), "k%d", i);
+        entries[i] = addFlashKey(key);
+        cmdline = sdscatfmt(cmdline, " %s", key);
+    }
+    client *c = makeClient(cmdline);
+    sdsfree(cmdline);
+    uint64_t waits = infoField("ext_storage_total_num_sync_waits:");
+
+    const char *err = nullptr;
+    EXPECT_EQ(waitForKeys(c, false, &err), 0);
+    EXPECT_FALSE(c->flag.blocked);
+    for (int i = 0; i < 20; i++) EXPECT_EQ(getStorageState(entries[i]), STORAGE_STATE_ONLY_MEMORY);
+    EXPECT_EQ(infoField("ext_storage_total_num_sync_waits:"), waits + 1);
+}
+
+/* Outside a script nothing can turn busy, so a DEBUG pause is lifted at once. */
+TEST_F(BlockClientTest, SyncWaitOutsideAScriptLiftsADebugPause) {
+    robj *a = addFlashKey("a");
+    client *c = makeClient("get a");
+    ASSERT_EQ(debugExtStorage("pause-foreground", "1"), "+OK\r\n");
+
+    const char *err = nullptr;
+    EXPECT_EQ(waitForKeys(c, false, &err), 0);
+    EXPECT_EQ(getStorageState(a), STORAGE_STATE_ONLY_MEMORY);
+    EXPECT_EQ(infoField("ext_storage_foreground_paused:"), 0u);
+}
+
+/* A forked child has no storage engine threads. A command on a key not in
+ * memory gets an error there and no fetch is started. */
+TEST_F(BlockClientTest, SyncWaitInAForkedChildFailsWithoutFetching) {
+    robj *a = addFlashKey("a");
+    addRawKey("b");
+    client *on_flash = makeClient("get a");
+    client *in_memory = makeClient("get b");
+    uint64_t waits = infoField("ext_storage_total_num_sync_waits:");
+    server.in_fork_child = CHILD_TYPE_LDB;
+
+    const char *err = nullptr;
+    EXPECT_EQ(extStorageWaitForKeys(in_memory, true, &err), 0);
+    EXPECT_EQ(err, nullptr);
+    EXPECT_EQ(extStorageWaitForKeys(on_flash, true, &err), ESPIPE);
+    server.in_fork_child = CHILD_TYPE_NONE;
+
+    ASSERT_NE(err, nullptr);
+    EXPECT_NE(strstr(err, "forked process"), nullptr);
+    EXPECT_EQ(getStorageState(a), STORAGE_STATE_ONLY_FLASH);
+    EXPECT_EQ(numFetching(), 0u);
+    EXPECT_EQ(infoField("ext_storage_total_num_sync_waits:"), waits);
 }
 
 TEST_F(BlockClientTest, AKeylessCommandDoesNotBlock) {

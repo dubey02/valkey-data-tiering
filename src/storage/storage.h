@@ -10,8 +10,9 @@
  * where the key is raw bytes. It stores the serialized value bytes a callback
  * hands it, so a storage engine need not know the object layout.
  *
- * Every call into a storage engine comes from the main thread, except
- * kill_threads, which the crash handler calls. */
+ * Every call into a storage engine comes from the main thread, or from a
+ * module thread while it holds the global lock, so calls never overlap. The
+ * exception is kill_threads, which the crash handler calls. */
 
 #ifndef VALKEY_STORAGE_H
 #define VALKEY_STORAGE_H

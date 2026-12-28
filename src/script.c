@@ -107,6 +107,15 @@ int scriptInterrupt(scriptRunCtx *run_ctx) {
     return (run_ctx->flags & SCRIPT_KILLED) ? SCRIPT_KILL : SCRIPT_CONTINUE;
 }
 
+int scriptInterruptRunning(void) {
+    serverAssert(scriptIsRunning());
+    return scriptInterrupt(curr_run_ctx);
+}
+
+int scriptIsKilled(void) {
+    return scriptIsRunning() && (curr_run_ctx->flags & SCRIPT_KILLED);
+}
+
 uint64_t scriptFlagsToCmdFlags(uint64_t cmd_flags, uint64_t script_flags) {
     /* If the script declared flags, clear the ones from the command and use the ones it declared.*/
     cmd_flags &= ~(CMD_STALE | CMD_DENYOOM | CMD_WRITE);
