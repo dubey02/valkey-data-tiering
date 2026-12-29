@@ -75,7 +75,7 @@ typedef struct extStorageStats {
 
 /* A fetch waiting for a queue slot. */
 typedef struct deferredFetch {
-    int dbid;
+    uint32_t storage_dbid;
     robj *entry; /* Referenced until the fetch is submitted or dropped. */
     mstime_t since;
 } deferredFetch;
@@ -171,6 +171,10 @@ typedef struct extStorageContext {
     hashtable *held_keys;
     /* One extLease per client that holds keys. */
     hashtable *leases;
+    /* The storage engine db_id of the keyspace at each database index. */
+    uint32_t *storage_dbid_of_db;
+    /* The database index of the keyspace with each storage engine db_id. */
+    int *db_of_storage_dbid;
 } extStorageContext;
 
 static extStorageContext ext_storage = {0};
@@ -453,6 +457,12 @@ void extStorageInit(void) {
     ext_storage.deferred_fetch_index = hashtableCreate(&deferredFetchSetType);
     ext_storage.held_keys = hashtableCreate(&heldKeyType);
     ext_storage.leases = hashtableCreate(&leaseType);
+    ext_storage.storage_dbid_of_db = zmalloc(sizeof(uint32_t) * server.dbnum);
+    ext_storage.db_of_storage_dbid = zmalloc(sizeof(int) * server.dbnum);
+    for (int i = 0; i < server.dbnum; i++) {
+        ext_storage.storage_dbid_of_db[i] = (uint32_t)i;
+        ext_storage.db_of_storage_dbid[i] = i;
+    }
     spillAccountReset();
 
     serverLog(LL_NOTICE, "Data tiering enabled. Storage engine \"%s\", capacity %llu bytes.", engine->name,
@@ -604,6 +614,10 @@ void extStorageDeinit(void) {
     }
     ext_storage.open = 0;
     ext_storage.engine = NULL;
+    zfree(ext_storage.storage_dbid_of_db);
+    ext_storage.storage_dbid_of_db = NULL;
+    zfree(ext_storage.db_of_storage_dbid);
+    ext_storage.db_of_storage_dbid = NULL;
 }
 
 /* Crash handler only. Stops the storage engine threads with no cleanup. */
@@ -896,6 +910,29 @@ robj *extStorageSpillSelectCandidate(int *dbid) {
     return NULL;
 }
 
+/* The storage engine db_id of the keyspace now at database index 'dbid'. */
+static uint32_t storageDbIdOf(int dbid) {
+    debugServerAssert(dbid >= 0 && dbid < server.dbnum);
+    return ext_storage.storage_dbid_of_db[dbid];
+}
+
+/* The database that now holds the keyspace with storage engine db_id 'storage_dbid'. */
+static serverDb *dbOfStorageDbId(uint32_t storage_dbid) {
+    debugServerAssert(storage_dbid < (uint32_t)server.dbnum);
+    return server.db[ext_storage.db_of_storage_dbid[storage_dbid]];
+}
+
+void extStorageSwapDb(int id1, int id2) {
+    if (!ext_storage.open) return;
+    uint32_t storage_dbid1 = storageDbIdOf(id1);
+    uint32_t storage_dbid2 = storageDbIdOf(id2);
+    ext_storage.storage_dbid_of_db[id1] = storage_dbid2;
+    ext_storage.storage_dbid_of_db[id2] = storage_dbid1;
+    ext_storage.db_of_storage_dbid[storage_dbid1] = id2;
+    ext_storage.db_of_storage_dbid[storage_dbid2] = id1;
+    debugServerAssert(ext_storage.db_of_storage_dbid[storageDbIdOf(id1)] == id1);
+}
+
 /* Submits an item to the storage engine, which borrows it until the completion
  * is polled. On any status other than STORAGE_OK nothing changes. */
 storageStatus extStorageSpillItem(int dbid, robj *entry) {
@@ -906,7 +943,7 @@ storageStatus extStorageSpillItem(int dbid, robj *entry) {
     sds key = objectGetKey(entry);
     incrRefCount(entry);                    /* Released in spillComplete(), keeps defrag from moving the entry. */
     ext_storage.stats.num_items_spilling++; /* Before put_async, which may serialize the entry before it returns. */
-    storageStatus status = ext_storage.engine->put_async((uint32_t)dbid, key, sdslen(key), entry, &req->request);
+    storageStatus status = ext_storage.engine->put_async(storageDbIdOf(dbid), key, sdslen(key), entry, &req->request);
     if (status != STORAGE_OK) {
         ext_storage.stats.num_items_spilling--;
         decrRefCount(entry);
@@ -1021,11 +1058,11 @@ static void spillComplete(const storageCompletion *comp) {
 
 /* Hands one fetch to the storage engine. Returns STORAGE_WOULDBLOCK, with
  * nothing changed, when the queue is full. */
-static storageStatus submitFetch(int dbid, robj *o) {
+static storageStatus submitFetch(uint32_t storage_dbid, robj *o) {
     sds key = objectGetKey(o);
     storageRequestContext *req = zcalloc(sizeof(*req));
     req->entry = o;
-    storageStatus st = ext_storage.engine->get_async(dbid, key, sdslen(key), req);
+    storageStatus st = ext_storage.engine->get_async(storage_dbid, key, sdslen(key), req);
     if (st == STORAGE_WOULDBLOCK) {
         zfree(req);
         return st;
@@ -1040,9 +1077,9 @@ static storageStatus submitFetch(int dbid, robj *o) {
 
 /* Puts a fetch aside until a queue slot frees. The entry stays ONLY_FLASH and
  * the clients blocked on the key stay blocked meanwhile. */
-static void deferFetch(int dbid, robj *o) {
+static void deferFetch(uint32_t storage_dbid, robj *o) {
     deferredFetch *df = zmalloc(sizeof(*df));
-    df->dbid = dbid;
+    df->storage_dbid = storage_dbid;
     df->entry = o;
     df->since = mstime();
     incrRefCount(o); /* Released when the fetch is submitted or dropped. */
@@ -1059,7 +1096,8 @@ void fetchItem(serverDb *db, robj *key) {
     if (state == STORAGE_STATE_COPYING_TO_MEMORY) return;
     serverAssert(state == STORAGE_STATE_ONLY_FLASH);
     if (hashtableFind(ext_storage.deferred_fetch_index, o, NULL)) return;
-    if (submitFetch(db->id, o) == STORAGE_WOULDBLOCK) deferFetch(db->id, o);
+    uint32_t storage_dbid = storageDbIdOf(db->id);
+    if (submitFetch(storage_dbid, o) == STORAGE_WOULDBLOCK) deferFetch(storage_dbid, o);
 }
 
 /* Takes a deferred fetch off the list and the index. */
@@ -1088,12 +1126,12 @@ static void retryDeferredFetches(void) {
     while ((ln = listFirst(ext_storage.deferred_fetches)) != NULL) {
         deferredFetch *df = listNodeValue(ln);
         robj *o = df->entry;
-        if (dbFind(server.db[df->dbid], objectGetKey(o)) != o) {
+        if (dbFind(dbOfStorageDbId(df->storage_dbid), objectGetKey(o)) != o) {
             dropDeferredFetch(ln);
             continue;
         }
         serverAssert(getStorageState(o) == STORAGE_STATE_ONLY_FLASH);
-        if (submitFetch(df->dbid, o) == STORAGE_WOULDBLOCK) return;
+        if (submitFetch(df->storage_dbid, o) == STORAGE_WOULDBLOCK) return;
         removeDeferredFetch(ln);
     }
 }
@@ -1210,13 +1248,41 @@ static void commandKeysAdd(commandKeys *ck, robj *key, int dbid) {
     ck->n++;
 }
 
-/* Adds the keys of one command, read from database 'dbid'. */
-static void collectCommandKeys(struct serverCommand *cmd, robj **argv, int argc, int dbid, commandKeys *ck) {
+/* The database a MOVE, or a COPY with DB, writes the key at argv[pos] to.
+ * COPY uses its last DB clause. Returns -1 for any other key or a bad command. */
+static int crossDbTarget(struct serverCommand *cmd, robj **argv, int argc, int pos) {
+    bool is_move = cmd->proc == moveCommand && pos == 1;
+    bool is_copy = cmd->proc == copyCommand && pos == 2;
+    if (!is_move && !is_copy) return -1;
+    int count;
+    int *positions = cmd->get_dbid_args(argv, argc, &count);
+    if (positions == NULL) return -1;
+    long long dbid;
+    getLongLongFromObject(argv[positions[count - 1]], &dbid); /* Range checked by get_dbid_args. */
+    zfree(positions);
+    return (int)dbid;
+}
+
+/* Adds the keys of one command run in database 'curdb'. Inside EXEC,
+ * 'cur_to_orig_db' maps a database index, as seen after the SWAPDBs queued
+ * before the command, to the database that holds that keyspace now. MOVE reads
+ * its key in 'curdb' and writes it in the target. */
+static void collectCommandKeys(struct serverCommand *cmd, robj **argv, int argc, int curdb, const int *cur_to_orig_db, commandKeys *ck) {
     if (!doesCommandHaveKeys(cmd)) return;
     getKeysResult result;
     initGetKeysResult(&result);
     int numkeys = getKeysFromCommand(cmd, argv, argc, &result);
-    for (int i = 0; i < numkeys; i++) commandKeysAdd(ck, argv[result.keys[i].pos], dbid);
+    int here = cur_to_orig_db ? cur_to_orig_db[curdb] : curdb;
+    for (int i = 0; i < numkeys; i++) {
+        robj *key = argv[result.keys[i].pos];
+        int target = crossDbTarget(cmd, argv, argc, result.keys[i].pos);
+        if (target == -1) {
+            commandKeysAdd(ck, key, here);
+            continue;
+        }
+        commandKeysAdd(ck, key, cur_to_orig_db ? cur_to_orig_db[target] : target);
+        if (cmd->proc == moveCommand) commandKeysAdd(ck, key, here);
+    }
     getKeysFreeResult(&result);
 }
 
@@ -1244,7 +1310,7 @@ static void collectExecKeys(client *c, commandKeys *ck) {
             }
             continue;
         }
-        collectCommandKeys(mc->cmd, mc->argv, mc->argc, cur_to_orig_db ? cur_to_orig_db[curdb] : curdb, ck);
+        collectCommandKeys(mc->cmd, mc->argv, mc->argc, curdb, cur_to_orig_db, ck);
     }
     zfree(cur_to_orig_db);
 }
@@ -1285,7 +1351,7 @@ bool extStorageBlockClientIfRequired(client *c) {
         if (!c->flag.multi || c->flag.dirty_cas || c->flag.dirty_exec) return false;
         collectExecKeys(c, &ck);
     } else {
-        collectCommandKeys(c->cmd, c->argv, c->argc, c->db->id, &ck);
+        collectCommandKeys(c->cmd, c->argv, c->argc, c->db->id, NULL, &ck);
     }
 
     robj *stackbuf[MAX_NUM_KEYS_FOR_STACK_BUFFER];
@@ -1334,7 +1400,7 @@ int extStorageWaitForKeys(client *c, bool in_script, const char **err) {
     if (!doesCommandHaveKeys(c->cmd)) return 0;
     commandKeys ck;
     commandKeysInit(&ck);
-    collectCommandKeys(c->cmd, c->argv, c->argc, c->db->id, &ck);
+    collectCommandKeys(c->cmd, c->argv, c->argc, c->db->id, NULL, &ck);
     int ret = 0;
     if (server.in_fork_child != CHILD_TYPE_NONE) {
         /* The storage engine threads don't exist in a forked child, so a fetch would never finish. */

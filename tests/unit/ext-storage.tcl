@@ -104,6 +104,10 @@ proc flash_items {} {
     return [getInfoProperty [r info storage_engine] storage_engine_total_num_items]
 }
 
+proc items_fetched {} {
+    return [getInfoProperty [r info ext_storage] ext_storage_total_num_items_fetched_from_storage]
+}
+
 # Waits until the storage engine holds at most $n records. FLUSHALL leaves
 # records behind (#51), so callers pass the count taken before their spills.
 proc wait_for_flash_items_at_most {n} {
@@ -189,6 +193,14 @@ proc fill_storage_queue {} {
         incr batch
         assert {$batch < 100}
     }
+}
+
+# Runs a command in database $db, then selects db 9 again. Returns the reply.
+proc in_db {db args} {
+    r select $db
+    catch {r {*}$args} reply opts
+    r select 9
+    return -options $opts $reply
 }
 
 # Sends GET $key from a new deferring client and waits until its fetch is on the
@@ -538,6 +550,151 @@ if {$tiering_built} {
             $rd close
             r swapdb 9 10
             assert_equal [list OK $val] $got
+        } {} {needs:debug singledb:skip}
+
+        # Invariant: a keyspace keeps its flash records through any chain of swaps.
+        test "Keys on flash keep their values through a chain of SWAPDB ($engine)" {
+            r flushall
+            foreach db {9 10 11} {
+                r select $db
+                r set k [string repeat $db 500]
+                assert_equal OK [r debug ext-storage spill k]
+                wait_for_flash k
+            }
+            r swapdb 9 10
+            r swapdb 10 11
+            # db 9 now holds the old db 10, db 10 the old db 11, db 11 the old db 9.
+            foreach {db from} {9 10 10 11 11 9} {
+                assert_equal [string repeat $from 500] [in_db $db get k]
+            }
+        } {} {needs:debug singledb:skip}
+
+        # Invariant: a spill goes to the keyspace the key is in when it spills.
+        test "A key spilled after SWAPDB comes back after swapping back ($engine)" {
+            r flushall
+            r swapdb 9 10
+            r set k [string repeat x 1000]
+            assert_equal OK [r debug ext-storage spill k]
+            wait_for_flash k
+            r swapdb 9 10
+            assert_equal [string repeat x 1000] [in_db 10 get k]
+        } {} {needs:debug singledb:skip}
+
+        # Invariant: a spill in flight across SWAPDB lands with the keyspace it left.
+        test "A spill in flight across SWAPDB is read back from the other database ($engine)" {
+            r flushall
+            r debug ext-storage pause-background 1
+            r set k [string repeat x 1000]
+            assert_equal OK [r debug ext-storage spill k]
+            r swapdb 9 10
+            r debug ext-storage pause-background 0
+            r select 10
+            wait_for_flash k
+            r select 9
+            assert_equal [string repeat x 1000] [in_db 10 get k]
+        } {} {needs:debug singledb:skip}
+
+        # Invariant: a fetch waiting for a queue slot follows its key to the other database.
+        test "A deferred fetch follows its key across SWAPDB ($engine)" {
+            r flushall
+            r set k [string repeat x 1000]
+            assert_equal OK [r debug ext-storage spill k]
+            wait_for_flash k
+            fill_storage_queue
+            set rd [start_deferred_get k]
+            r swapdb 9 10
+            r debug ext-storage pause-background 0
+            # The GET runs again in db 9, which no longer has k.
+            assert_equal {} [$rd read]
+            $rd close
+            # The fetch was not dropped, so k is back in memory in db 10.
+            assert_match {* storage_state:0 *} [in_db 10 debug object k fast]
+            assert_equal [string repeat x 1000] [in_db 10 get k]
+            assert_equal 0 [getInfoProperty [r info] blocked_clients]
+        } {} {needs:debug singledb:skip}
+
+        # Invariant: SWAPDB wakes no client. A client blocked across it wakes when
+        # its fetch completes, then runs in its own database.
+        test "A GET blocked on a fetch across SWAPDB reads the swapped-in key ($engine)" {
+            r flushall
+            r set k [string repeat x 1000]
+            assert_equal OK [r debug ext-storage spill k]
+            wait_for_flash k
+            in_db 10 set k new
+            r debug ext-storage pause-foreground 1
+            set rd [valkey_deferring_client]
+            $rd get k
+            wait_for_blocked_clients_count 1
+            r swapdb 9 10
+            # db 9 now has k in memory, but the client still waits for its fetch.
+            assert_equal 1 [getInfoProperty [r info] blocked_clients]
+            r debug ext-storage pause-foreground 0
+            assert_equal new [$rd read]
+            $rd close
+            assert_equal [string repeat x 1000] [in_db 10 get k]
+        } {} {needs:debug singledb:skip}
+
+        # Invariant: a list client that SWAPDB wakes runs through the gate, so it fetches a
+        # list on flash before it pops.
+        test "BLPOP wakes on a list on flash that SWAPDB brings in ($engine)" {
+            r flushall
+            set val [string repeat x 1000]
+            in_db 10 rpush l $val
+            r select 10
+            assert_equal OK [r debug ext-storage spill l]
+            wait_for_flash l
+            r select 9
+            set rd [valkey_deferring_client]
+            $rd blpop l 0
+            wait_for_blocked_clients_count 1
+            set fetched [items_fetched]
+            r swapdb 9 10
+            assert_equal [list l $val] [$rd read]
+            $rd close
+            assert {[items_fetched] > $fetched}
+            assert_equal 0 [r exists l]
+        } {} {needs:debug singledb:skip}
+
+        # Invariant: MOVE and COPY fetch a destination on flash in the database they write
+        # to before replacing it. COPY writes to its last DB clause.
+        test "MOVE and COPY to another database fetch a destination on flash first ($engine)" {
+            r flushall
+            set base [flash_items]
+            foreach {db cmd} {10 {move k 10 replace} 11 {copy k k db 11 replace} 12 {copy k k db 10 db 12 replace}} {
+                in_db $db set k [string repeat d 1000]
+                r select $db
+                assert_equal OK [r debug ext-storage spill k]
+                wait_for_flash k
+                r select 9
+                r set k [string repeat s 1000]
+                set fetched [items_fetched]
+                assert_equal 1 [r {*}$cmd]
+                assert {[items_fetched] > $fetched}
+                assert_match {* storage_state:0 *} [in_db $db debug object k fast]
+                assert_equal [string repeat s 1000] [in_db $db get k]
+            }
+            # The replaced values left no record behind.
+            wait_for_flash_items_at_most $base
+        } {} {needs:debug singledb:skip}
+
+        # Invariant: EXEC checks a MOVE destination in the database a queued SWAPDB moves it to.
+        test "EXEC fetches a MOVE destination that a queued SWAPDB moves ($engine)" {
+            r flushall
+            set base [flash_items]
+            in_db 10 set k [string repeat d 1000]
+            r select 10
+            assert_equal OK [r debug ext-storage spill k]
+            wait_for_flash k
+            r select 9
+            r set k [string repeat s 1000]
+            set fetched [items_fetched]
+            r multi
+            r swapdb 10 11
+            r move k 11 replace
+            assert_equal {OK 1} [r exec]
+            assert {[items_fetched] > $fetched}
+            assert_equal [string repeat s 1000] [in_db 11 get k]
+            wait_for_flash_items_at_most $base
         } {} {needs:debug singledb:skip}
 
         test "A client waiting on a fetch holds all its keys in memory ($engine)" {
@@ -1105,6 +1262,38 @@ if {$tiering_built} {
             r eval {return server.call('append', 'big', 'y')} 0
             assert_equal [list 1001] [r exec]
         } {} {needs:debug}
+
+        # Invariant: a script's sync wait reads keys through the SWAPDB map and
+        # fetches a MOVE destination on flash in the other database.
+        test "A script reads and moves keys on flash after its own SWAPDB ($engine)" {
+            r flushall
+            set base [flash_items]
+            set ten [string repeat t 1000]
+            set jval [string repeat j 1000]
+            in_db 10 set k $ten
+            in_db 10 set j $jval
+            in_db 11 set j [string repeat o 1000]
+            r select 10
+            assert_equal OK [r debug ext-storage spill k]
+            wait_for_flash k
+            r select 11
+            assert_equal OK [r debug ext-storage spill j]
+            wait_for_flash j
+            r select 9
+            set script {
+                server.call('swapdb', 9, 10)
+                local got = server.call('get', 'k')
+                local moved = server.call('move', 'j', 11, 'replace')
+                server.call('swapdb', 9, 10)
+                return {got, moved}
+            }
+            assert_equal [list $ten 1] [r eval $script 0]
+            assert_match {* storage_state:0 *} [in_db 11 debug object j fast]
+            assert_equal $jval [in_db 11 get j]
+            assert_equal $ten [in_db 10 get k]
+            # The replaced value on flash left no record behind.
+            wait_for_flash_items_at_most $base
+        } {} {needs:debug singledb:skip}
 
         # Invariant: a script waits only for keys not in memory. Declared keys are fetched by
         # the gate before it runs.
@@ -1741,6 +1930,28 @@ if {$tiering_built} {
             $rd close
             $replica config set ext-storage-throttle-enabled no maxmemory 0
         } {OK} {needs:debug}
+
+        # Invariant: a replica swaps its own map when it applies its primary's SWAPDB.
+        test "A replica reads its values on flash after its primary's SWAPDB ($engine)" {
+            $primary flushall
+            set nine [string repeat 9 1000]
+            set ten [string repeat t 1000]
+            $primary set k $nine
+            $primary select 10
+            $primary set k $ten
+            $primary select 9
+            wait_for_ofs_sync $primary $replica
+            foreach db {9 10} {
+                $replica select $db
+                assert_equal OK [$replica debug ext-storage spill k]
+                wait_for_flash k
+            }
+            $replica select 9
+            $primary swapdb 9 10
+            wait_for_ofs_sync $primary $replica
+            assert_equal $ten [in_db 9 get k]
+            assert_equal $nine [in_db 10 get k]
+        } {} {needs:debug singledb:skip}
     }
     }
     file delete -force $primary_path $replica_path

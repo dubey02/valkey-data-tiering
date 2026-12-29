@@ -1763,18 +1763,9 @@ TEST_F(SpillSubmitTest, WouldBlockChangesNothing) {
     ASSERT_LT(queued, 1000) << "the engine's queue never filled";
 
     robj *entry = addRawKey("key");
-
-    EXPECT_EQ(extStorageSpillItem(0, entry), STORAGE_WOULDBLOCK);
-    EXPECT_EQ(getStorageState(entry), STORAGE_STATE_ONLY_MEMORY);
-    EXPECT_EQ(objectGetRefcount(entry), 1);
-}
-
-TEST_F(SpillSubmitTest, ARejectedItemChangesNothing) {
-    robj *entry = addRawKey("key");
     unsigned long long refused = infoField("ext_storage_total_num_spills_refused");
 
-    /* The engine rejects a database it wasn't opened with. */
-    EXPECT_EQ(extStorageSpillItem(server.dbnum, entry), STORAGE_ERR_REJECTED);
+    EXPECT_EQ(extStorageSpillItem(0, entry), STORAGE_WOULDBLOCK);
     EXPECT_EQ(getStorageState(entry), STORAGE_STATE_ONLY_MEMORY);
     EXPECT_EQ(objectGetRefcount(entry), 1);
     EXPECT_EQ(infoField("ext_storage_total_num_spills_refused"), refused + 1);
