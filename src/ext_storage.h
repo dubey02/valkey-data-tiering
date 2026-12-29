@@ -59,8 +59,8 @@ const storageSerializer *extStorageSerializer(void);
 /* Returns the coldest key that can be spilled and sets *dbid, or NULL. */
 robj *extStorageSpillSelectCandidate(int *dbid);
 
-/* Submits a key's value to the storage engine. Nothing changes unless it
- * returns STORAGE_OK. */
+/* Submits the value of a key in database index 'dbid' to the storage engine.
+ * Nothing changes unless it returns STORAGE_OK. */
 storageStatus extStorageSpillItem(int dbid, robj *entry);
 
 /* Handles DEBUG EXT-STORAGE. Returns 0, without replying, for any other DEBUG
@@ -96,6 +96,10 @@ bool extStorageSpillOverMaxmemory(size_t mem_tofree);
 /* Waits for every spill in flight to finish. Any DEBUG pause is lifted first. */
 void extStorageSpillDrain(void);
 
+/* Swaps the storage engine db_ids of databases id1 and id2. Called after their
+ * keyspaces are swapped, so each keyspace keeps its records. */
+void extStorageSwapDb(int id1, int id2);
+
 /* Whether ext-storage-spill-policy and an LRU or LFU maxmemory-policy disagree. */
 bool extStorageSpillPolicyConflicts(void);
 
@@ -116,6 +120,10 @@ static inline bool extStorageSpillOverMaxmemory(size_t mem_tofree) {
     return true;
 }
 static inline void extStorageSpillDrain(void) {
+}
+static inline void extStorageSwapDb(int id1, int id2) {
+    UNUSED(id1);
+    UNUSED(id2);
 }
 
 #endif /* USE_EXT_STORAGE */

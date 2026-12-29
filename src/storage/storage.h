@@ -10,6 +10,12 @@
  * where the key is raw bytes. It stores the serialized value bytes a callback
  * hands it, so a storage engine need not know the object layout.
  *
+ * A db_id names the records of one keyspace and is in [0, num_databases). It
+ * stays with the keyspace when SWAPDB moves the keyspace to another database
+ * index, so it is not the SELECT index. The valkey server swaps db_ids itself,
+ * so a storage engine keeps its records where they are on a SWAPDB. A db_id
+ * means nothing after close or on another node.
+ *
  * Every call into a storage engine comes from the main thread, or from a
  * module thread while it holds the global lock, so calls never overlap. The
  * exception is kill_threads, which the crash handler calls. */
@@ -99,7 +105,7 @@ typedef struct storageCompletion {
     storageOpType op_type;
     /* The operation's result. */
     storageStatus status;
-    /* The database the record belongs to. */
+    /* The db_id the request was submitted with. */
     uint32_t db_id;
     /* The keyless value object, for a successful GET. NULL otherwise. Owned by
      * the caller once polled. */
@@ -146,7 +152,7 @@ typedef struct storageConfig {
     const char *path;
     /* Byte budget for the storage engine. */
     uint64_t capacity_bytes;
-    /* Number of databases. */
+    /* Number of db_ids, one per database. */
     uint32_t num_databases;
     /* Serialization callbacks. */
     storageSerializer serializer;
